@@ -1,15 +1,17 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BOUNDARY_OSM_ID, MAP_CENTER, SEARCH_VIEWBOX, SYSTEM_ID } from "../config";
 import { KINDS } from "../core/bikeways";
 import { loadBoundary, type Boundary } from "../core/boundary";
 import { geocode, reverseGeocode, suggestPlaces } from "../core/geocode";
 import { buildCustomPlan, walkOnlyPlan } from "../core/planner";
-import { useRide } from "./useRide";
+import { useNavigation } from "./useNavigation";
 import { norm, searchCampus, type CampusPlace } from "../core/campus";
-import { planRoutes, rankPlans } from "../core/planner";
+import { effortMinutes, planRoutes, pruneDominated, rankPlans } from "../core/planner";
 import { analyzePlan, strictRefiner } from "../core/roads";
 import { FallbackProvider, OsrmProvider, ValhallaProvider } from "../core/routing";
-import { DEFAULT_PREFS, STUDENT_PLAN, type Place, type Plan, type RoadPrefs, type Station } from "../core/types";
+import { DEFAULT_PREFS, STUDENT_PLAN, type Place, type Plan, type RoadPrefs, type Station, type ViaPoint } from "../core/types";
+import { insertVia, MAX_VIAS, moveVia, removeVia } from "../core/vias";
+import { ViaMenu } from "./ViaMenu";
 import { BikeIcon, InfoIcon, MoonIcon, PinIcon, SearchIcon, SunIcon, TargetIcon, WalkIcon } from "./icons";
 import { MapView } from "./MapView";
 import { PlaceMenu } from "./PlaceMenu";
@@ -19,7 +21,6 @@ import { describePlans } from "../core/planNotes";
 import { googleDirectUrl } from "../core/navLinks";
 import { myBikeStation, startsOnBike } from "../core/myBike";
 import { chainFromIds, readShareParam, shareFromPlan, shareUrl, type SharedRoute } from "../core/share";
-import { useRideCues } from "./useRideCues";
 import { readCues, writeCues } from "../core/cues";
 import { ago, loadStations } from "../core/stationCache";
 import { clearSession, readSession, saveSession, type Session } from "../core/rideSession";
@@ -32,7 +33,9 @@ import { useBikeTimer } from "./useBikeTimer";
 import { countUse, useUsageCounts } from "./usage";
 import { editChain, type DockAction } from "../core/dockActions";
 import { PlanCard } from "./PlanCard";
-import { NavSheet } from "./NavSheet";
+import { NavigationView } from "./NavigationView";
+import { doneLine, pointAlong, remainingLine } from "../core/navigation";
+import { MT } from "../core/maneuvers";
 import { TerrainPicker } from "./TerrainPicker";
 
 type Target = "origin" | "destination";
@@ -47,6 +50,8 @@ const hm = (m: number) => {
   return t < 60 ? `${t} min` : `${Math.floor(t / 60)} h${t % 60 ? ` ${t % 60} min` : ""}`;
 };
 const SNAPS: Snap[] = ["peek", "half", "full"];
+/** At most this many bike routes on screen (after near-duplicates are dropped). */
+const MAX_BIKE_OPTIONS = 5;
 
 export function App() {
   const [stations, setStations] = useState<Station[]>([]);
@@ -69,6 +74,7 @@ export function App() {
   const [selected, setSelected] = useState(0);
   const [editing, setEditing] = useState(false); // editing the docks of the custom route
   const [dockMenu, setDockMenu] = useState<Station | null>(null); // a dock was long-pressed
+  const [viaMenu, setViaMenu] = useState<number | null>(null); // a pass-through point on the map was tapped
   const [status, setStatus] = useState<string>("Loading docks…");
   const [busy, setBusy] = useState(false);
   const [backup, setBackup] = useState("");
@@ -519,6 +525,7 @@ export function App() {
           startWithBike: haveBike,
           startMinutesLeft: firstLeft,
           refineRide: prefs.strict && prefs.traffic < KINDS.length - 1 ? strictRefiner(provider, prefs.traffic) : undefined,
+          onProgress: (what) => { if (!stale()) setStatus(what); },
         });
       } catch (e) { planError = e as Error; }
       if (stale()) return;
@@ -529,12 +536,14 @@ export function App() {
           try { return { ...p, roads: await analyzePlan(p) }; } catch { return p; }
         }),
       );
-      const bikeRanked = rankPlans(withRoads, prefs.traffic);
+      // Rank, then drop routes another one beats on every count, so each card is a real choice.
+      const bikeRanked = rankPlans(pruneDominated(rankPlans(withRoads, prefs.traffic)).slice(0, MAX_BIKE_OPTIONS), prefs.traffic);
       const walkPlan = await walking;
       if (stale()) return;
       if (!bikeRanked.length && !walkPlan) throw planError ?? new Error("No routes found");
       // Walking goes first (as "Recommended") when it's at least as fast as the best bike route; otherwise it's the last option.
-      const walkFirst = !!walkPlan && (!bikeRanked.length || walkPlan.totalMinutes <= bikeRanked[0].totalMinutes);
+      // Compared on effort: renting, docking and any swaps take time and hassle the bike's trip time leaves out.
+      const walkFirst = !!walkPlan && (!bikeRanked.length || walkPlan.totalMinutes <= effortMinutes(bikeRanked[0]));
       const bikes = walkFirst
         ? bikeRanked.map((p, i) => ({ ...p, label: `Option ${i + 2} · ${p.label.split(" · ")[1] ?? ""}` }))
         : bikeRanked;
@@ -582,7 +591,7 @@ export function App() {
         if (!docks) { if (!stale()) setStatus("A dock on that shared route isn't available any more. Search this trip to get fresh routes."); return; }
         const chain = r.bikeLeft != null ? [myBikeStation(r.origin), ...docks] : docks;
         const refine = r.prefs.strict && r.prefs.traffic < KINDS.length - 1 ? strictRefiner(provider, r.prefs.traffic) : undefined;
-        np = await buildCustomPlan(r.origin, r.destination, chain, provider, { maxRideMinutes: r.swapsOn ? r.maxRide : STUDENT_PLAN.freeMinutes, startMinutesLeft: r.bikeLeft ?? undefined, refineRide: refine });
+        np = await buildCustomPlan(r.origin, r.destination, chain, provider, { maxRideMinutes: r.swapsOn ? r.maxRide : STUDENT_PLAN.freeMinutes, startMinutesLeft: r.bikeLeft ?? undefined, refineRide: refine }, r.vias ?? []);
         const swaps = docks.length - (r.bikeLeft != null ? 1 : 2);
         np = { ...np, id: "shared", label: `Shared route · ${swaps <= 0 ? "Direct" : swaps === 1 ? "1 swap" : `${swaps} swaps`}` };
         try { np = { ...np, roads: await analyzePlan(np) }; } catch { /* road types are a bonus */ }
@@ -618,8 +627,27 @@ export function App() {
 
   const plan = plans[selected] ?? null;
   const blurbs = useMemo(() => describePlans(plans, { showCost: swapsOn }), [plans, swapsOn]);
-  const ride = useRide(plan, destination, destination?.label.split(",")[0]);
-  /** While riding, keep dock counts fresh so "dock is full" warnings are current. */
+  const destName = destination?.label.split(",")[0];
+  const [cues, setCues] = useState(() => readCues());
+  // The timer needs the navigation (to know when a bike is unlocked or docked) and the navigation needs the timer
+  // (to start and stop it), so the leg-change handler reaches the timer through a ref.
+  const timerRef = useRef<ReturnType<typeof useBikeTimer> | null>(null);
+  const ride = useNavigation(plan, destination, destName, {
+    voice: cues,
+    prefs,
+    onLegChange: (c) => {
+      const t = timerRef.current;
+      if (!t) return;
+      // Leaving a ride leg means the bike was docked; starting one means a bike was unlocked. Moved on by GPS rather than
+      // a tap: count the free time from when the rider reached the dock (they unlocked it some time after that).
+      if (c.fromKind === "ride" && c.to > c.from && t.running) t.stop();
+      if (c.toKind === "ride" && c.to > c.from) {
+        const used = !c.manual && c.arrivedAt ? Math.min(5, Math.max(0, (Date.now() - c.arrivedAt) / 60_000)) : 0;
+        t.start(used, !c.manual);
+      }
+    },
+  });
+  /** While navigating, keep dock counts fresh so "dock is full" warnings are current. */
   useEffect(() => {
     if (!ride.active) return;
     const t = setInterval(() => {
@@ -631,11 +659,12 @@ export function App() {
   // The dock the current ride ends at: its open docks and bikes go in the timer's notifications.
   const endDock = useMemo(() => {
     if (!ride.active) return null;
-    const leg = ride.legs.slice(ride.index).find((l) => l.kind === "ride" && l.dockId);
+    const leg = ride.trip.legs.slice(ride.nav.leg).find((l) => l.kind === "ride" && l.dockId);
     const st = leg?.dockId ? stations.find((x) => x.id === leg.dockId) : undefined;
     return st ? { id: st.id, name: st.name, ...countsOf(st) } : null;
-  }, [ride.active, ride.legs, ride.index, stations]);
+  }, [ride.active, ride.trip, ride.nav.leg, stations]);
   const timer = useBikeTimer(endDock);
+  timerRef.current = timer;
   useUsageCounts();
   // "I've docked" on a timer notification: the service worker has stopped the pushes; clear the timer here too.
   useEffect(() => {
@@ -645,17 +674,11 @@ export function App() {
     navigator.serviceWorker?.addEventListener("message", on);
     return () => navigator.serviceWorker?.removeEventListener("message", on);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const [cues, setCues] = useState(() => readCues());
-  useRideCues(cues, ride.active, ride.legs, ride.index);
-  // Reaching the end of a ride leg (a dock) means the bike is docked: stop the timer.
-  const prevLeg = useRef(0);
-  useEffect(() => {
-    const from = ride.legs[prevLeg.current];
-    if (timer.running && ride.index > prevLeg.current && from?.kind === "ride" && from.atStop) timer.stop();
-    prevLeg.current = ride.index;
-  }, [ride.index]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [dockH, setDockH] = useState(0); // height of ride mode's bottom panel
+  const [navTop, setNavTop] = useState(0); // height of the turn banner
+  const [dockH, setDockH] = useState(0); // height of the navigation panel
+  const onNavHeights = useCallback((t: number, b: number) => { setNavTop(t); setDockH(b); }, []);
   const [legFocus, setLegFocus] = useState(0);
+  const allowSim = useMemo(() => import.meta.env.DEV || new URLSearchParams(location.search).has("sim"), []);
   const startRide = () => {
     countUse("ride_start");
     ride.start(); setSnap("peek");
@@ -663,41 +686,38 @@ export function App() {
     if (plan && startsOnBike(plan) && plan.startMinutesLeft != null) timer.start(STUDENT_PLAN.freeMinutes - plan.startMinutesLeft);
   };
 
-  // ---- Resume: a ride in progress survives the page being closed or reloaded (switching apps can do that on a phone) ----
+  // ---- Resume: a trip in progress survives the page being closed or reloaded (switching apps can do that on a phone) ----
   const [resume, setResume] = useState<Session | null>(() => readSession());
-  const [resuming, setResuming] = useState<Session | null>(null);
   const wasRiding = useRef(false);
   useEffect(() => {
-    if (ride.active && plan && origin && destination) saveSession({ plan, origin, destination, index: ride.index, savedAt: Date.now() });
-    else if (wasRiding.current) clearSession(); // the ride ended: forget it
+    if (ride.active && plan && origin && destination) saveSession({ plan, origin, destination, index: ride.nav.leg, savedAt: Date.now() });
+    else if (wasRiding.current) clearSession(); // the trip ended: forget it
     wasRiding.current = ride.active;
-  }, [ride.active, ride.index, plan?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [ride.active, ride.nav.leg, plan?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const resumeRide = () => {
     if (!resume) return;
     cancelSearch();
     setOrigin(resume.origin); setDestination(resume.destination);
     setText({ origin: resume.origin.label, destination: resume.destination.label });
     setPlans([resume.plan]); setSelected(0); setDoneSig(sigOf(resume.origin, resume.destination));
-    setResuming(resume); setResume(null);
+    // Started right here, from the tap, so the browser lets it speak and keep the screen on.
+    ride.start(resume.index, { plan: resume.plan, destination: resume.destination, destinationName: resume.destination.label.split(",")[0] });
+    setSnap("peek"); setResume(null);
   };
   const dismissResume = () => { clearSession(); setResume(null); };
-  // Wait for the restored plan to be in place before starting, or switching plans would end the ride again.
-  useEffect(() => {
-    if (!resuming || plan?.id !== resuming.plan.id) return;
-    ride.start(); ride.setIndex(resuming.index); setSnap("peek"); setResuming(null);
-  }, [resuming, plan?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- Custom route: the rider picks the docks (pencil on a card, or a dock's popup / long-press menu on the map) ----
   const bikePlan = plan && !plan.walkOnly ? plan : null;
   const chainIds = bikePlan && !startsOnBike(bikePlan) ? bikePlan.stations.map((s) => s.id) : null; // no dock editing when you start on your own bike
-  const rebuildCustom = async (chain: Station[]) => {
+  /** Rebuild the custom route from these docks and pass-through points (by default the ones the route on screen has). */
+  const rebuildCustom = async (chain: Station[], vias: ViaPoint[] = bikePlan?.vias ?? []) => {
     if (!origin || !destination) return;
     const stale = newSearch();
     setBusy(true);
     setStatus("Updating your route…");
     try {
       const provider = new FallbackProvider(new ValhallaProvider(prefs), new OsrmProvider());
-      let np = await buildCustomPlan(origin, destination, chain, provider, { maxRideMinutes: swapsOn ? maxRide : STUDENT_PLAN.freeMinutes, startMinutesLeft: firstLeft });
+      let np = await buildCustomPlan(origin, destination, chain, provider, { maxRideMinutes: swapsOn ? maxRide : STUDENT_PLAN.freeMinutes, startMinutesLeft: firstLeft }, vias);
       try { np = { ...np, roads: await analyzePlan(np) }; } catch { /* road types are a bonus */ }
       if (stale()) return;
       setPlans((prev) => [np, ...prev.filter((p) => p.id !== "custom")]);
@@ -705,7 +725,7 @@ export function App() {
       setDetail(0);
       setStatus("");
     } catch (e) {
-      if (!stale()) setStatus(`Couldn't build that route (${(e as Error).message}). Try different docks.`);
+      if (!stale()) setStatus(`Couldn't build that route (${(e as Error).message}). Try different docks${vias.length ? " or pass-through points" : ""}.`);
     } finally {
       if (!stale()) setBusy(false);
     }
@@ -739,10 +759,44 @@ export function App() {
     setEditing(true);
     rebuildCustom(next);
   };
-  const rideLeg = ride.active && !ride.done ? ride.legs[ride.index]?.geometry ?? null : null;
+  // ---- Pass-through points: long-press the map → "Pass through here" (opens the editor if it isn't open yet) ----
+  const canVia = !!bikePlan && !startsOnBike(bikePlan) && !ride.active;
+  const editVias = (next: ViaPoint[]) => {
+    if (!bikePlan) return;
+    if (bikePlan.id !== "custom") startEdit(bikePlan);
+    setEditing(true);
+    rebuildCustom(bikePlan.stations, next);
+  };
+  const addVia = async (lat: number, lon: number, label: string | null) => {
+    setMenu(null);
+    setPicking(null);
+    if (!bikePlan) return;
+    setStatus("Updating your route…");
+    // A name for the list and the map, if the address lookup answers quickly; the route doesn't wait long for it.
+    const name = label ?? await Promise.race([reverseGeocode(lat, lon).catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), 1500))]);
+    const next = insertVia(bikePlan, { lat, lon, ...(name ? { label: name } : {}) });
+    if (!next) {
+      setStatus((bikePlan.vias?.length ?? 0) >= MAX_VIAS ? `A route can pass through at most ${MAX_VIAS} points. Remove one first.` : "The route already passes through there.");
+      return;
+    }
+    editVias(next);
+  };
+  const dropVia = (i: number) => { setViaMenu(null); if (bikePlan?.vias) editVias(removeVia(bikePlan.vias, i)); };
+  const shiftVia = async (i: number, lat: number, lon: number) => {
+    if (!bikePlan?.vias?.[i]) return;
+    const name = await Promise.race([reverseGeocode(lat, lon).catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), 1500))]);
+    editVias(moveVia(bikePlan.vias, i, { lat, lon, ...(name ? { label: name } : {}) }));
+  };
+
+  // Navigation on the map: what's left of the leg, what's done, and the next turn.
+  const navLeg = ride.active && !ride.done ? ride.trip.legs[ride.nav.leg] ?? null : null;
+  const rideLeg = useMemo(() => (navLeg ? remainingLine(navLeg, ride.nav.along) : null), [navLeg, ride.nav.along]);
+  const rideDone = useMemo(() => (navLeg ? doneLine(navLeg, ride.nav.along) : null), [navLeg, ride.nav.along]);
+  const nextTurn = ride.view?.next && ride.view.next.type !== MT.Destination && navLeg ? pointAlong(navLeg, ride.view.next.at) : null;
+  const turnAt = useMemo(() => nextTurn, [nextTurn?.lat, nextTurn?.lon]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <div className={`app${ride.active ? " riding" : ""}`} style={{ ["--sheet-h" as string]: `${ride.active ? dockH : sheetH}px` }}>
+    <div className={`app${ride.active ? " riding" : ""}`} style={{ ["--sheet-h" as string]: `${ride.active ? dockH : sheetH}px`, ["--nav-top" as string]: `${navTop}px` }}>
       <MapView
         center={MAP_CENTER}
         stations={stations}
@@ -756,12 +810,16 @@ export function App() {
         onMapClick={onMapClick}
         onLongPress={onLongPress}
         onMovePoint={onMovePoint}
-        me={ride.active ? ride.pos : null}
+        me={ride.active ? (ride.shown ? { ...ride.shown, accuracy: ride.nav.distToRoute < 20 ? undefined : ride.fix?.accuracy } : null) : null}
         loadedAt={loadedAt}
         refreshing={refreshing}
         onRefresh={refreshStations}
-        follow={false}
+        follow={ride.active && ride.follow}
         leg={rideLeg}
+        legDone={rideDone}
+        legKey={ride.active ? `${ride.nav.leg}:${navLeg?.rerouted ? "r" : ""}:${navLeg?.toName ?? ""}` : ""}
+        turnAt={turnAt}
+        coveredTop={ride.active ? navTop : 0}
         legFocus={legFocus}
         compass={ride.active}
         dark={dark}
@@ -770,23 +828,22 @@ export function App() {
         chainIds={chainIds}
         onDockAction={onDockAction}
         onDockPress={(s) => setDockMenu(s)}
+        onViaPress={canVia ? (i) => setViaMenu(i) : undefined}
+        onMoveVia={canVia ? shiftVia : undefined}
       />
-      {ride.active && plan && !plan.walkOnly && destination && (
-        <NavSheet
+      {ride.active && plan && destination && (
+        <NavigationView
+          nav={ride}
           plan={plan}
-          legs={ride.legs}
-          index={ride.index}
-          onIndex={(i) => { ride.setIndex(Math.max(0, Math.min(ride.legs.length, i))); setLegFocus((n) => n + 1); }}
-          pos={ride.pos}
-          error={ride.error}
-          destinationName={destination.label || "your destination"}
-          onStop={() => { timer.stop(); ride.stop(); }}
-          onHeight={setDockH}
-          timer={timer}
-          cues={cues}
-          onCues={() => setCues((c) => { writeCues(!c); return !c; })}
           stations={stations}
-          onFocusStation={(s) => setFocus({ lat: s.lat, lon: s.lon, n: Date.now() })}
+          voice={cues}
+          onVoice={() => setCues((c) => { writeCues(!c); return !c; })}
+          onStop={() => { timer.stop(); ride.stop(); }}
+          onHeights={onNavHeights}
+          onFocusStation={(s) => { ride.setFollow(false); setFocus({ lat: s.lat, lon: s.lon, n: Date.now() }); }}
+          onOverview={() => { ride.setFollow(false); setLegFocus((n) => n + 1); }}
+          timer={timer}
+          allowSim={allowSim}
         />
       )}
       {busy && (
@@ -795,15 +852,15 @@ export function App() {
         </div>
       )}
       {ride.active && !ride.done && !ride.follow && (
-        <button className="recenter" onClick={() => { ride.setFollow(true); setLegFocus((n) => n + 1); }} aria-label="Show this leg">
-          <TargetIcon size={20} /> Show leg
+        <button className="recenter" onClick={() => ride.setFollow(true)} aria-label="Follow my position">
+          <TargetIcon size={20} /> Re-center
         </button>
       )}
       {plan && !plan.walkOnly && !ride.active && (
         <button className="start-fab" onClick={startRide}><BikeIcon size={20} /> Start</button>
       )}
       {plan?.walkOnly && destination && !ride.active && (
-        <a className="start-fab" href={googleDirectUrl(destination, "walking")} target="_blank" rel="noreferrer"><WalkIcon size={20} /> Start</a>
+        <button className="start-fab" onClick={startRide}><WalkIcon size={20} /> Start</button>
       )}
       {plans.length > 0 && !ride.active && (
         <div className="back-row">
@@ -841,8 +898,8 @@ export function App() {
           <span />
         </div>
         <header className="brand" onPointerDown={onGrabDown} onPointerMove={onGrabMove} onPointerUp={onGrabUp} onPointerCancel={onGrabUp}>
-          <img src="/badgergo-logo.png" alt="" width={44} height={44} />
-          <h1>BadgerGo!</h1>
+          <img src={`${import.meta.env.BASE_URL}badgergo-logo.png`} alt="" width={44} height={44} />
+          <h1>BadgerGo!{import.meta.env.MODE === "prototype" && <span className="proto-tag">Prototype</span>}</h1>
           {infoBtn("in-header")}
           {themeBtn("in-header")}
         </header>
@@ -1039,8 +1096,10 @@ export function App() {
                   onSelect={() => selectCard(i)}
                   onEdit={p.walkOnly || startsOnBike(p) ? undefined : () => startEdit(p)}
                   editing={editing && p.id === "custom"}
-                  onRemoveStop={(k) => { const next = p.stations.filter((_, j) => j !== k); if (next.length >= 2) rebuildCustom(next); }}
-                  onReorder={(next) => rebuildCustom(next)}
+                  onRemoveStop={(k) => { const next = p.stations.filter((_, j) => j !== k); if (next.length >= 2) rebuildCustom(next, p.vias ?? []); }}
+                  onReorder={(next) => rebuildCustom(next, p.vias ?? [])}
+                  onRemoveVia={(k) => { if (p.vias) rebuildCustom(p.stations, removeVia(p.vias, k)); }}
+                  onFocusVia={(k) => { const v = p.vias?.[k]; if (v) setFocus({ lat: v.lat, lon: v.lon, n: Date.now() }); }}
                   onDone={() => setEditing(false)}
                   onDiscard={discardCustom}
                   onFocusStation={(s) => setFocus({ lat: s.lat, lon: s.lon, n: Date.now() })}
@@ -1058,16 +1117,20 @@ export function App() {
         </div>
         <a className="bcycle-logo" href="https://madison.bcycle.com/" target="_blank" rel="noopener noreferrer" title="Madison BCycle">
           <span>Using public data from</span>
-          <img src="/madison-bcycle-logo.png" alt="Madison BCycle" height={30} />
+          <img src={`${import.meta.env.BASE_URL}madison-bcycle-logo.png`} alt="Madison BCycle" height={30} />
         </a>
       </aside>
       {dockMenu && <DockMenu station={dockMenu} chainIds={chainIds} onAction={onDockAction} onClose={() => setDockMenu(null)} />}
+      {viaMenu != null && bikePlan?.vias?.[viaMenu] && (
+        <ViaMenu via={bikePlan.vias[viaMenu]} n={viaMenu + 1} onRemove={() => dropVia(viaMenu)} onClose={() => setViaMenu(null)} />
+      )}
       {menu && (
         <PlaceMenu
           lat={menu.lat}
           lon={menu.lon}
           label={menu.label}
           onClose={() => setMenu(null)}
+          onVia={canVia ? () => addVia(menu.lat, menu.lon, menu.label) : undefined}
           onSet={(t) => {
             place(t, menu.lat, menu.lon, menu.label);
             autoGo(t, { lat: menu.lat, lon: menu.lon, label: menu.label || `${menu.lat.toFixed(5)}, ${menu.lon.toFixed(5)}` });

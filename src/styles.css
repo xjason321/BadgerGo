@@ -785,3 +785,109 @@ a.start-fab { text-decoration: none; }
 
 .nav-timer-note { color: var(--muted); font-size: 12px; }
 .nav-timer-notify { justify-self: start; border: 0; padding: 0; background: none; color: var(--ink); font-size: 12.5px; font-weight: 800; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+
+/* ---------------------------------------------------------------------------------------------
+   In-app navigation: the turn banner over the top of the map, the trip panel at the bottom.
+   --------------------------------------------------------------------------------------------- */
+.nv-top { position: fixed; z-index: 820; top: calc(8px + env(safe-area-inset-top)); left: 8px; right: 8px; max-width: 560px; margin: 0 auto; font-family: Inter, system-ui, sans-serif; }
+.nv-banner { display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 20px; background: #0b3b25; color: #fff; box-shadow: 0 10px 28px #0007; cursor: pointer; min-height: 64px; }
+.nv-banner > svg, .nv-banner > .nv-spin { flex: none; color: #b8f23a; }
+.nv-banner > div { min-width: 0; display: grid; gap: 2px; }
+.nv-banner em { font-style: normal; font-size: 26px; font-weight: 800; letter-spacing: -.02em; line-height: 1; font-variant-numeric: tabular-nums; }
+.nv-banner b { font-size: 17px; font-weight: 800; line-height: 1.25; }
+.nv-banner span { font-size: 13.5px; color: #c7e8d3; line-height: 1.3; }
+.nv-banner .nv-then { display: flex; align-items: center; gap: 6px; margin-top: 4px; padding-top: 6px; border-top: 1px solid #ffffff26; }
+.nv-banner .nv-then svg { color: #b8f23a; flex: none; }
+.nv-top.arrived .nv-banner { background: #b8f23a; color: #0b3b25; }
+.nv-top.arrived .nv-banner > svg { color: #0b3b25; }
+.nv-top.arrived .nv-banner span { color: #2b5a3d; }
+.nv-top.off .nv-banner { background: #7c2d12; }
+.nv-top.off .nv-banner > svg { color: #fdba74; }
+.nv-spin { width: 40px; height: 40px; border-radius: 50%; border: 4px solid #ffffff33; border-top-color: #b8f23a; animation: reload-spin .9s linear infinite; }
+.app.riding .leaflet-top.leaflet-right { margin-top: calc(var(--nav-top, 90px) + 12px); }
+.app.riding .working-pill { display: none; }
+.app.riding .leaflet-bottom { bottom: var(--sheet-h, 0px); }
+
+.nv-sheet { position: fixed; z-index: 800; left: 0; right: 0; bottom: 0; max-width: 560px; margin: 0 auto; background: var(--card); color: var(--ink);
+  border-radius: 22px 22px 0 0; padding: 12px 14px calc(14px + env(safe-area-inset-bottom)); box-shadow: 0 -8px 26px #0006; display: grid; gap: 10px;
+  max-height: 62dvh; overflow-y: auto; scrollbar-width: none; font-family: Inter, system-ui, sans-serif; }
+.nv-sheet::-webkit-scrollbar { display: none; }
+.nv-summary { display: flex; align-items: center; gap: 10px; }
+.nv-end, .nv-icon { flex: none; width: 42px; height: 42px; border-radius: 50%; border: 0; display: grid; place-items: center; background: var(--tint); color: var(--ink); cursor: pointer; }
+.nv-end { background: #e5484d1f; color: var(--bad); }
+.nv-icon:not(.on)[aria-pressed="false"] { opacity: .6; }
+.nv-eta { flex: 1; min-width: 0; display: grid; text-align: center; }
+.nv-eta b { font-size: 22px; font-weight: 800; letter-spacing: -.02em; color: var(--g700); line-height: 1.1; }
+.nv-eta span { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nv-legs { margin: 0 !important; }
+.nv-sheet .nav-steps { --d: clamp(14px, calc(210px / var(--n, 3)), 22px); gap: 0; min-width: 0; }
+.nv-sheet .nav-steps li { min-width: 0; }
+.nv-sheet .nav-steps li + li { flex: 1 1 0; }
+.nv-sheet .nav-steps li + li::before { flex: 1 1 0; width: auto; min-width: 3px; margin: 0 3px; }
+.nv-sheet .nav-steps .dot { flex: none; width: var(--d); height: var(--d); }
+.nv-sheet .nav-steps .dot svg { width: calc(var(--d) * .55); height: calc(var(--d) * .55); }
+.nv-leg { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.nv-leg > svg { flex: none; color: var(--g700); }
+.nv-leg > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nv-leg i { font-style: normal; color: var(--muted); }
+.nv-leg small { flex: none; font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.nv-note { font-size: 13px; padding: 8px 12px; border-radius: 12px; background: var(--soft); }
+.nv-note.warn { background: #e5484d1f; color: var(--bad); font-weight: 700; }
+
+.nv-spare { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 14px; font-size: 13.5px; background: #16a34a1a; box-shadow: inset 0 0 0 2px #16a34a55; }
+.nv-spare > svg { flex: none; color: var(--ok); }
+.nv-spare span { flex: 1; min-width: 0; }
+.nv-spare b { font-variant-numeric: tabular-nums; }
+.nv-spare em { flex: none; font-style: normal; font-weight: 800; color: var(--ok); }
+.nv-spare.tight { background: #f5a6231f; box-shadow: inset 0 0 0 2px #f5a623; }
+.nv-spare.tight > svg, .nv-spare.tight em { color: var(--warn); }
+.nv-spare.over { background: #e5484d26; box-shadow: inset 0 0 0 2px #e5484d; }
+.nv-spare.over > svg, .nv-spare.over em { color: var(--bad); }
+
+.nv-arrive { display: grid; gap: 8px; }
+.nv-arrive small { text-align: center; font-size: 12.5px; color: var(--muted); }
+.nv-arrive .warn { font-size: 13px; font-weight: 700; color: var(--bad); }
+.nv-more-btn { justify-self: center; border: 0; background: none; color: var(--ink-2); font: 700 13px Inter, system-ui, sans-serif; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; padding: 2px 8px; }
+.nv-more { display: grid; gap: 12px; padding-top: 2px; }
+.nv-turns { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.nv-turns li { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.nv-turns li svg { flex: none; color: var(--g700); }
+.nv-turns li span { flex: 1; min-width: 0; }
+.nv-turns li i { color: var(--muted); font-style: normal; }
+.nv-turns li small { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.nv-sv, .nv-links a { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); font-weight: 700; font-size: 13.5px; text-decoration: underline; text-underline-offset: 3px; }
+.nv-links { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+.nv-links button { border: 0; background: var(--tint); color: var(--ink); border-radius: 999px; padding: 7px 12px; font: 700 13px Inter, system-ui, sans-serif; cursor: pointer; }
+.nv-links button:disabled { opacity: .4; cursor: default; }
+.nv-small { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.nv-awake { color: var(--warn); font-weight: 700; }
+.nv-awake.on { color: var(--ok); }
+.nv-sim { justify-self: start; border: 1px dashed var(--muted); background: none; color: var(--ink-2); border-radius: 999px; padding: 6px 12px; font: 700 12.5px Inter, system-ui, sans-serif; cursor: pointer; }
+button.dock-row-go { border: 0; cursor: pointer; font: 800 15px Inter, system-ui, sans-serif; }
+.nv-sheet .nav-primary { width: 100%; }
+
+/* The rider on the map: a dot, with a pointer for the way they face. */
+.me-wrap { position: relative; width: 44px; height: 44px; display: grid; place-items: center; will-change: transform; }
+.me-cone { position: absolute; left: 50%; top: 0; width: 0; height: 0; transform: translateX(-50%); border-left: 11px solid transparent; border-right: 11px solid transparent; border-bottom: 20px solid #2563ebcc; filter: drop-shadow(0 1px 2px #0006); }
+.turn-dot { width: 16px; height: 16px; box-sizing: border-box; border-radius: 50%; background: #fff; border: 4px solid #0b3b25; box-shadow: 0 1px 4px #0007; }
+[data-theme="dark"] .nv-eta b { color: var(--lime); }
+[data-theme="dark"] .nv-banner { box-shadow: 0 10px 28px #000a, inset 0 0 0 1px #ffffff1f; }
+
+/* The test build at /prototype says so in its header. */
+.proto-tag { margin-left: 8px; padding: 2px 8px; border-radius: 999px; background: #b8f23a; color: #0b3b25; font-size: 11px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; vertical-align: middle; }
+
+/* ---------------------------------------------------------------------------------------------
+   Pass-through points ("Pass through here" on a long press)
+   --------------------------------------------------------------------------------------------- */
+.menu-btn.via .ico { background: #7c3aed; }
+.menu-btn.rm .ico { background: #475569; }
+.via-pin { width: 22px; height: 22px; transform: rotate(45deg); border-radius: 5px; background: #7c3aed; border: 3px solid #fff; box-shadow: 0 2px 8px #0006; display: grid; place-items: center; cursor: pointer; }
+.via-pin span { transform: rotate(-45deg); color: #fff; font: 800 11px/1 Inter, system-ui, sans-serif; }
+.plan .through { display: flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 650; color: #7c3aed; }
+[data-theme="dark"] .plan .through { color: #c4b5fd; }
+.edit-tiles .via-slot { list-style: none; display: grid; gap: 4px; margin: 2px 0 6px 24px; padding-left: 14px; border-left: 3px dotted #7c3aed; }
+.edit-tiles .via-slot.ride { margin-top: -2px; }
+.edit-tiles .via-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 4px; border-radius: 10px; background: #7c3aed14; }
+.edit-tiles .via-name { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0; text-align: left; font-size: 12.5px; color: var(--ink); cursor: pointer; }
+.edit-tiles .via-name b { font-weight: 700; overflow-wrap: anywhere; }
+.edit-tiles .via-num { flex: none; width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; background: #7c3aed; color: #fff; font-size: 11px; font-weight: 800; }

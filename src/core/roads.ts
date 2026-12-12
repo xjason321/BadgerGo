@@ -155,7 +155,7 @@ export function offendingPoints(segments: RoadSegment[], level: number, graceM =
  * offending road edges, and route again, until the ride is clean. Throws NoRouteError if it can't be.
  */
 export function strictRefiner(provider: RoutingProvider, level: number, f?: typeof fetch, baseUrl?: string) {
-  return async (first: Segment, from: LatLng, to: LatLng): Promise<Segment> => {
+  return async (first: Segment, from: LatLng, to: LatLng, via?: LatLng[]): Promise<Segment> => {
     let seg = first;
     const excluded: LatLng[] = [];
     for (let round = 0; round <= MAX_ROUNDS; round++) {
@@ -166,7 +166,7 @@ export function strictRefiner(provider: RoutingProvider, level: number, f?: type
       if (round === MAX_ROUNDS) break;
       excluded.push(...bad);
       try {
-        const r = await provider.route("bike", from, to, false, excluded.slice(-45));
+        const r = await provider.route("bike", from, to, false, excluded.slice(-45), via);
         if (!r.length) break;
         seg = r[0];
       } catch (e) {

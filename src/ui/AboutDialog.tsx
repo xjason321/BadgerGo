@@ -17,7 +17,7 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
       <div className="about" role="dialog" aria-modal="true" aria-label="About BadgerGo" onClick={(e) => e.stopPropagation()}>
         <button className="about-x" onClick={onClose} aria-label="Close"><CloseIcon size={18} /></button>
         <div className="about-head">
-          <img src="/badgergo-logo.png" alt="" width={44} height={44} />
+          <img src={`${import.meta.env.BASE_URL}badgergo-logo.png`} alt="" width={44} height={44} />
           <div>
             <h2>BadgerGo!</h2>
             <span>Bike-share trip planning for Madison</span>

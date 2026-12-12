@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { fileURLToPath } from "node:url";
 import { loadEnv, type Plugin } from "vite";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 
@@ -57,9 +58,43 @@ function analyticsRoute(): Plugin {
   };
 }
 
+/**
+ * `vite build --mode prototype` (npm run deploy:prototype): the same app served from badgergo.app/prototype/ by its own
+ * Worker (wrangler.prototype.jsonc), next to the real site. Its files go in dist-prototype/prototype/ because the Worker
+ * looks up assets by the full request path. This puts the headers file at the Worker's asset root, keeps search engines
+ * out, and gives the prototype its own installable-app identity so it never replaces the real BadgerGo on a phone.
+ */
+const PROTOTYPE_BASE = "/prototype/";
+const PROTOTYPE_ROOT = "dist-prototype";
+function prototypeBuild(): Plugin {
+  return {
+    name: "badgergo-prototype",
+    apply: (_c, env) => env.command === "build" && env.mode === "prototype",
+    closeBundle() {
+      const out = resolve(process.cwd(), PROTOTYPE_ROOT, PROTOTYPE_BASE.slice(1));
+      const mf = resolve(out, "manifest.webmanifest");
+      const m = JSON.parse(readFileSync(mf, "utf8"));
+      m.id = m.start_url = m.scope = PROTOTYPE_BASE;
+      m.name = "BadgerGo! Prototype";
+      m.short_name = "BadgerGo β";
+      m.icons = m.icons.map((i: { src: string }) => ({ ...i, src: PROTOTYPE_BASE + i.src.replace(/^\//, "") }));
+      writeFileSync(mf, JSON.stringify(m, null, 2));
+      const headers = resolve(out, "_headers");
+      if (existsSync(headers)) {
+        const text = readFileSync(headers, "utf8").replace(/^\/sw\.js$/m, `${PROTOTYPE_BASE}sw.js`);
+        writeFileSync(resolve(process.cwd(), PROTOTYPE_ROOT, "_headers"), `${text.trimEnd()}\n\n# The prototype: not for search engines.\n${PROTOTYPE_BASE}*\n  X-Robots-Tag: noindex, nofollow\n`);
+        rmSync(headers); // only the root copy is read; this one would be served as a plain file
+      }
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), analyticsRoute(), csp(loadEnv(mode, process.cwd(), "VITE_").VITE_VALHALLA_URL)],
-  build: { rollupOptions: { input: { main: resolve(process.cwd(), "index.html"), analytics: resolve(process.cwd(), "analytics.html") } } },
+  plugins: [react(), analyticsRoute(), csp(loadEnv(mode, process.cwd(), "VITE_").VITE_VALHALLA_URL), prototypeBuild()],
+  base: mode === "prototype" ? PROTOTYPE_BASE : "/",
+  build: mode === "prototype"
+    ? { outDir: `${PROTOTYPE_ROOT}${PROTOTYPE_BASE}`.replace(/\/$/, ""), emptyOutDir: true, rollupOptions: { input: { main: resolve(process.cwd(), "index.html") } } }
+    : { rollupOptions: { input: { main: resolve(process.cwd(), "index.html"), analytics: resolve(process.cwd(), "analytics.html") } } },
   server: {
     allowedHosts: [".trycloudflare.com", ".ngrok-free.app", ".ngrok.app"],
     proxy: {

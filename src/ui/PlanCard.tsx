@@ -5,7 +5,8 @@ import { formatDistance } from "../core/ride";
 import { trafficExposure } from "../core/planner";
 import { overageCost } from "../core/pricing";
 import { STUDENT_PLAN, type Plan, type Station } from "../core/types";
-import { AlertIcon, BikeIcon, CheckIcon, ClockIcon, CloseIcon, DollarIcon, PencilIcon, RouteIcon, ShareIcon, SwapIcon, WalkIcon } from "./icons";
+import { viaName } from "../core/vias";
+import { AlertIcon, BikeIcon, CheckIcon, ClockIcon, CloseIcon, DollarIcon, PencilIcon, RouteIcon, ShareIcon, SwapIcon, ViaIcon, WalkIcon } from "./icons";
 import { ElevationProfile } from "./ElevationProfile";
 import { startsOnBike } from "../core/myBike";
 import { RoadBar } from "./RoadBar";
@@ -35,6 +36,10 @@ interface Props {
   onDiscard?: () => void;
   /** The rider grabbed a dock tile: show it on the map. */
   onFocusStation?: (s: Station) => void;
+  /** Remove pass-through point i (index into plan.vias). */
+  onRemoveVia?: (i: number) => void;
+  /** Show pass-through point i on the map. */
+  onFocusVia?: (i: number) => void;
   /** Live docks, used to suggest backups near the pick-up and drop-off. */
   stations?: Station[];
   /** How this route differs from the others, shown under its name. */
@@ -46,9 +51,9 @@ interface Props {
 }
 
 /** One route suggestion: headline numbers, then the trip step by step. */
-export function PlanCard({ plan: p, index, selected, trafficLevel, onSelect, onEdit, editing, onRemoveStop, onReorder, onDone, onDiscard, onFocusStation, stations, blurb, showCost = true, onShare }: Props) {
+export function PlanCard({ plan: p, index, selected, trafficLevel, onSelect, onEdit, editing, onRemoveStop, onReorder, onDone, onDiscard, onFocusStation, onRemoveVia, onFocusVia, stations, blurb, showCost = true, onShare }: Props) {
   if (p.walkOnly) return <WalkCard plan={p} index={index} selected={selected} onSelect={onSelect} showCost={showCost} onShare={onShare} />;
-  if (editing) return <EditCard plan={p} onRemoveStop={onRemoveStop} onReorder={onReorder} onDone={onDone} onDiscard={onDiscard} onFocusStation={onFocusStation} showCost={showCost} />;
+  if (editing) return <EditCard plan={p} onRemoveStop={onRemoveStop} onReorder={onReorder} onDone={onDone} onDiscard={onDiscard} onFocusStation={onFocusStation} onRemoveVia={onRemoveVia} onFocusVia={onFocusVia} showCost={showCost} />;
   const swaps = p.stations.length - 2;
   const [name, kind] = p.label.split(" · ");
   const directCost = p.directRideMinutes == null ? 0 : overageCost(p.directRideMinutes, STUDENT_PLAN);
@@ -96,6 +101,7 @@ export function PlanCard({ plan: p, index, selected, trafficLevel, onSelect, onE
             <div className="step">
               <span className="what">{min(p.walkToDock.durationMin)} walk</span>
               <span className="to">to {p.stations[0].name}</span>
+              <Through plan={p} hop={0} />
               <Pill n={p.stations[0].isRenting ? p.stations[0].bikesAvailable : 0} noun="bike" />
             </div>
           </li>
@@ -109,6 +115,7 @@ export function PlanCard({ plan: p, index, selected, trafficLevel, onSelect, onE
               <div className="step">
                 <span className="what">{min(r.durationMin)} ride</span>
                 <span className="to">{last ? "to" : "swap at"} {to.name}</span>
+                <Through plan={p} hop={j + 1} />
                 {!last && <span className="tag"><SwapIcon size={12} /> Swap</span>}
                 <Pill n={to.isReturning ? to.docksAvailable : 0} noun="open dock" />
                 <StreetViewLinks geometry={r.geometry} />
@@ -121,6 +128,7 @@ export function PlanCard({ plan: p, index, selected, trafficLevel, onSelect, onE
           <div className="step">
             <span className="what">{min(p.walkFromDock.durationMin)} walk</span>
             <span className="to">to your destination</span>
+            <Through plan={p} hop={p.stations.length} />
           </div>
         </li>
       </ol>
@@ -173,8 +181,15 @@ export function PlanCard({ plan: p, index, selected, trafficLevel, onSelect, onE
   );
 }
 
+/** "through Picnic Point · Library Mall": the pass-through points on one part of the trip. */
+function Through({ plan, hop }: { plan: Plan; hop: number }) {
+  const v = (plan.vias ?? []).filter((x) => x.hop === hop);
+  if (!v.length) return null;
+  return <span className="through"><ViaIcon size={12} /> through {v.map(viaName).join(" · ")}</span>;
+}
+
 /** While editing, the card is just the custom route: its three numbers and the docks as draggable tiles with the time between them. */
-function EditCard({ plan: p, onRemoveStop, onReorder, onDone, onDiscard, onFocusStation, showCost = true }: Pick<Props, "plan" | "onRemoveStop" | "onReorder" | "onDone" | "onDiscard" | "onFocusStation" | "showCost">) {
+function EditCard({ plan: p, onRemoveStop, onReorder, onDone, onDiscard, onFocusStation, onRemoveVia, onFocusVia, showCost = true }: Pick<Props, "plan" | "onRemoveStop" | "onReorder" | "onDone" | "onDiscard" | "onFocusStation" | "onRemoveVia" | "onFocusVia" | "showCost">) {
   const dist = p.rides.reduce((a, r) => a + r.distanceM, 0);
   return (
     <li className="plan sel edit-card" onClick={(e) => e.stopPropagation()}>
@@ -195,8 +210,8 @@ function EditCard({ plan: p, onRemoveStop, onReorder, onDone, onDiscard, onFocus
         <div><BikeIcon /><b>{min(p.rideMinutes)}</b><span>riding</span></div>
         <div><RouteIcon /><b>{miles(dist)} mi</b><span>distance</span></div>
       </div>
-      <EditStops plan={p} onRemove={onRemoveStop} onReorder={onReorder} onFocus={onFocusStation} />
-      <p className="edit-hint">Select a dock on the map to pick up, swap or drop off there.</p>
+      <EditStops plan={p} onRemove={onRemoveStop} onReorder={onReorder} onFocus={onFocusStation} onRemoveVia={onRemoveVia} onFocusVia={onFocusVia} />
+      <p className="edit-hint">Select a dock on the map to pick up, swap or drop off there. Long-press anywhere on the map and choose “Pass through here” to send the route through that spot.</p>
       <button className="edit-discard" onClick={onDiscard}>Discard custom route</button>
     </li>
   );
@@ -209,7 +224,7 @@ const GripIcon = () => (
 );
 
 /** The route's docks as tiles you reorder by dragging the grip (like Google Maps); the time between neighbours sits in the gap. */
-function EditStops({ plan, onRemove, onReorder, onFocus }: { plan: Plan; onRemove?: (i: number) => void; onReorder?: (s: Station[]) => void; onFocus?: (s: Station) => void }) {
+function EditStops({ plan, onRemove, onReorder, onFocus, onRemoveVia, onFocusVia }: { plan: Plan; onRemove?: (i: number) => void; onReorder?: (s: Station[]) => void; onFocus?: (s: Station) => void; onRemoveVia?: (i: number) => void; onFocusVia?: (i: number) => void }) {
   const stations = plan.stations;
   const [order, setOrder] = useState<Station[] | null>(null); // the new order, shown until the route has been rebuilt
   const [drag, setDrag] = useState<{ from: number; to: number; dy: number; h: number } | null>(null);
@@ -255,10 +270,23 @@ function EditStops({ plan, onRemove, onReorder, onFocus }: { plan: Plan; onRemov
     return 0;
   };
   const gapText = (j: number) => (stale ? "…" : `${min(plan.rides[j]?.durationMin ?? 0)} ride`);
+  // Pass-through points on each part of the trip, with their index in plan.vias (for removing). Hidden while the docks
+  // are being reordered: they're re-spread over the new hops when the route is rebuilt.
+  const vias = (hop: number) => (stale ? [] : (plan.vias ?? []).map((v, i) => ({ v, i })).filter((x) => x.v.hop === hop));
+  const viaRows = (hop: number) => vias(hop).map(({ v, i }) => (
+    <div key={`via${i}`} className="via-row">
+      <button className="via-name" onClick={() => onFocusVia?.(i)} title="Show on the map">
+        <span className="via-num">{i + 1}</span>
+        <span>Through <b>{viaName(v)}</b></span>
+      </button>
+      <button className="rm" onClick={() => onRemoveVia?.(i)} aria-label={`Stop passing through ${viaName(v)}`}><CloseIcon size={16} /></button>
+    </div>
+  ));
 
   return (
     <ol className="edit-tiles">
       <li className="leg walk"><WalkIcon size={14} /> {min(plan.walkToDock.durationMin)} walk to first dock</li>
+      {vias(0).length > 0 && <li className="via-slot">{viaRows(0)}</li>}
       {list.map((s, i) => {
         const long = !stale && i < last && (plan.rides[i]?.durationMin ?? 0) > STUDENT_PLAN.freeMinutes;
         return (
@@ -293,10 +321,12 @@ function EditStops({ plan, onRemove, onReorder, onFocus }: { plan: Plan; onRemov
             {i < last && (
               <div className={`leg ride${long ? " long" : ""}`}><BikeIcon size={14} /> {gapText(i)}</div>
             )}
+            {i < last && vias(i + 1).length > 0 && <div className="via-slot ride">{viaRows(i + 1)}</div>}
           </li>
         );
       })}
       <li className="leg walk"><WalkIcon size={14} /> {min(plan.walkFromDock.durationMin)} walk to your destination</li>
+      {vias(list.length).length > 0 && <li className="via-slot">{viaRows(list.length)}</li>}
     </ol>
   );
 }

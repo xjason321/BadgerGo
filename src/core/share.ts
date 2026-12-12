@@ -1,7 +1,8 @@
 import { SEARCH_VIEWBOX } from "../config";
 import { KINDS } from "./bikeways";
 import { isMyBike } from "./myBike";
-import type { Place, Plan, RoadPrefs, Station } from "./types";
+import type { Place, Plan, RoadPrefs, Station, ViaPoint } from "./types";
+import { MAX_VIAS } from "./vias";
 
 /** Everything needed to rebuild one route on another phone: where it goes, which docks, and how it was planned. */
 export interface SharedRoute {
@@ -15,6 +16,8 @@ export interface SharedRoute {
   swapsOn: boolean;
   maxRide: number;
   prefs: RoadPrefs;
+  /** Points the route passes through, in order (custom routes). */
+  vias?: ViaPoint[];
 }
 
 /** The query parameter that carries a shared route. */
@@ -54,6 +57,7 @@ export function encodeShare(r: SharedRoute): string {
       sw: r.swapsOn ? 1 : 0,
       m: r.maxRide,
       p: [r.prefs.traffic, r.prefs.strict ? 1 : 0, UNPAVED.indexOf(r.prefs.unpaved), HILLS.indexOf(r.prefs.hills)],
+      ...(r.vias?.length ? { x: r.vias.slice(0, MAX_VIAS).map((v) => [r5(v.lat), r5(v.lon), (v.label ?? "").slice(0, 60)]) } : {}),
     }),
   );
 }
@@ -101,6 +105,19 @@ export function decodeShare(token: string): SharedRoute | null {
     const unpaved = pick(UNPAVED, p[2]);
     const hills = pick(HILLS, p[3]);
     if (!Number.isInteger(traffic) || traffic < 0 || traffic >= KINDS.length || !unpaved || !hills) return null;
+    // Pass-through points (optional; links from before they existed have none).
+    let vias: ViaPoint[] | undefined;
+    if (j.x !== undefined) {
+      if (walkOnly || !Array.isArray(j.x) || j.x.length > MAX_VIAS) return null;
+      vias = [];
+      for (const x of j.x as unknown[]) {
+        if (!Array.isArray(x) || x.length < 2) return null;
+        const [lat, lon, label] = x;
+        if (!isNum(lat) || !isNum(lon) || !inArea(lat, lon)) return null;
+        const clean = typeof label === "string" ? cleanLabel(label).slice(0, 60) : "";
+        vias.push({ lat, lon, ...(clean ? { label: clean } : {}) });
+      }
+    }
     return {
       origin,
       destination,
@@ -110,6 +127,7 @@ export function decodeShare(token: string): SharedRoute | null {
       swapsOn: j.sw !== 0,
       maxRide,
       prefs: { traffic, strict: p[1] === 1, unpaved, hills },
+      ...(vias?.length ? { vias } : {}),
     };
   } catch {
     return null;
@@ -146,6 +164,7 @@ export function shareFromPlan(
     swapsOn: ctx.swapsOn,
     maxRide: ctx.maxRide,
     prefs: ctx.prefs,
+    ...(!plan.walkOnly && plan.vias?.length ? { vias: plan.vias.map(({ lat, lon, label }) => ({ lat, lon, ...(label ? { label } : {}) })) } : {}),
   };
 }
 

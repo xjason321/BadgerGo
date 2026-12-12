@@ -1,0 +1,13 @@
+// The PROTOTYPE: the app as it is in this folder, served at badgergo.app/prototype/ next to the real site, for trying
+// changes on a phone before they go live. Its own Worker, deployed by hand with `npm run deploy:prototype` (after
+// `npx wrangler login`); the real site and the stats Worker are untouched. A Worker route on a path takes precedence
+// over the site's own domain, just like badgergo.app/api/* for the stats Worker.
+// Files are built into dist-prototype/prototype/ (vite --mode prototype) because the Worker serves assets by the full
+// request path. Like wrangler.stats.jsonc, this is deliberately not named wrangler.jsonc.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "badgergo-prototype",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "badgergo.app/prototype*", "zone_name": "badgergo.app" }],
+  "assets": { "directory": "./dist-prototype", "html_handling": "auto-trailing-slash", "not_found_handling": "none" }
+}

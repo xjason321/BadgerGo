@@ -1,5 +1,6 @@
 import { VALHALLA_URL } from "../config";
 import { bicycleCosting } from "./prefs";
+import { cumulativeM, fromOsrm, fromValhalla } from "./maneuvers";
 import { decodePolyline } from "./polyline";
 import type { LatLng, RoadPrefs, Segment } from "./types";
 
@@ -8,12 +9,17 @@ import type { LatLng, RoadPrefs, Segment } from "./types";
  * Swap implementations (Valhalla, OSRM, Google Directions) behind this interface.
  */
 export interface RoutingProvider {
-  /** `exclude`: points whose nearest road edges must not be used (bike routing, Valhalla only). */
-  route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, exclude?: LatLng[]): Promise<Segment[]>;
+  /**
+   * `exclude`: points whose nearest road edges must not be used (bike routing, Valhalla only).
+   * `via`: points the route must pass through on the way, in order (no stop there; alternatives are off when given).
+   */
+  route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, exclude?: LatLng[], via?: LatLng[]): Promise<Segment[]>;
   /** Bike minutes from one point to each of `targets`; null where there is no route. */
   row(from: LatLng, targets: LatLng[]): Promise<(number | null)[]>;
   /** Bike minutes from every point to every other point; null where there is no route. */
   matrix(points: LatLng[]): Promise<(number | null)[][]>;
+  /** Walking minutes from one point to each of `targets`; null where there is no route. Optional: planners fall back to an estimate. */
+  walkRow?(from: LatLng, targets: LatLng[]): Promise<(number | null)[]>;
 }
 
 /** The router answered but there is genuinely no route (as opposed to being down). */
@@ -107,28 +113,44 @@ export class ValhallaProvider implements RoutingProvider {
       : { costing: "pedestrian" };
   }
 
-  async route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, exclude?: LatLng[]): Promise<Segment[]> {
+  async route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, exclude?: LatLng[], via?: LatLng[]): Promise<Segment[]> {
     const data = await this.post("/route", {
       ...(exclude?.length ? { exclude_locations: exclude.map((p) => ({ lat: +p.lat.toFixed(6), lon: +p.lon.toFixed(6) })) } : {}),
       locations: [
         { lat: from.lat, lon: from.lon, ...(mode === "bike" ? { radius: DOCK_RADIUS_M } : {}) },
+        // "via": pass through without stopping or splitting the trip into legs; a U-turn there is allowed (a dead end).
+        ...(via ?? []).map((p) => ({ lat: +p.lat.toFixed(6), lon: +p.lon.toFixed(6), type: "via" })),
         { lat: to.lat, lon: to.lon, ...(mode === "bike" ? { radius: DOCK_RADIUS_M } : {}) },
       ],
       ...this.costing(mode),
-      directions_type: "none",
-      ...(alternatives ? { alternates: 2 } : {}),
+      // Turn-by-turn instructions for in-app navigation (written and spoken forms).
+      directions_type: "instructions",
+      ...(alternatives && !via?.length ? { alternates: 2 } : {}),
     });
     const trips = [data.trip, ...(data.alternates ?? []).map((a: any) => a.trip)].filter(Boolean);
     return trips.map((t: any): Segment => {
       const shape: string = t.legs[0].shape;
+      const geometry = decodePolyline(shape);
+      const maneuvers = fromValhalla(t.legs[0].maneuvers, geometry.length);
       return {
         mode,
         durationMin: t.summary.time / 60,
         distanceM: t.summary.length * 1000,
-        geometry: decodePolyline(shape),
+        geometry,
         shape,
+        ...(maneuvers.length ? { maneuvers } : {}),
       };
     });
+  }
+
+  async walkRow(from: LatLng, targets: LatLng[]): Promise<(number | null)[]> {
+    const pt = (p: LatLng) => ({ lat: +p.lat.toFixed(5), lon: +p.lon.toFixed(5) });
+    const out: (number | null)[] = targets.map(() => null);
+    for (let j = 0; j < targets.length; j += 100) {
+      const data = await this.post("/sources_to_targets", { sources: [pt(from)], targets: targets.slice(j, j + 100).map(pt), costing: "pedestrian" });
+      for (const c of data.sources_to_targets[0] as any[]) out[j + c.to_index] = c.time == null ? null : c.time / 60;
+    }
+    return out;
   }
 
   async row(from: LatLng, targets: LatLng[]): Promise<(number | null)[]> {
@@ -186,23 +208,45 @@ const OSRM: Record<"walk" | "bike", string> = {
 /** OSRM fetch that gives up after 8 s (the public server sometimes just hangs). */
 const osrmFetch: typeof fetch = (i, o) => fetch(i, { ...o, signal: AbortSignal.timeout(8000) });
 
+/**
+ * OSRM splits a route with pass-through points into one leg per stretch. Join their steps into one list: drop the
+ * "arrive" at each pass-through point and turn the next stretch's "depart" into "continue".
+ */
+export function osrmSteps(legs: unknown): unknown[] {
+  if (!Array.isArray(legs)) return [];
+  return legs.flatMap((l: any, k: number) =>
+    (Array.isArray(l?.steps) ? l.steps : [])
+      .filter((s: any) => !(k < legs.length - 1 && s?.maneuver?.type === "arrive"))
+      .map((s: any) => (k > 0 && s?.maneuver?.type === "depart" ? { ...s, maneuver: { ...s.maneuver, type: "continue", modifier: "straight" } } : s)),
+  );
+}
+
 export class OsrmProvider implements RoutingProvider {
   constructor(private f: typeof fetch = osrmFetch) {}
 
-  async route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean): Promise<Segment[]> {
-    const coords = `${from.lon},${from.lat};${to.lon},${to.lat}`;
-    const url = `${OSRM[mode]}/route/v1/driving/${coords}?overview=full&geometries=geojson&alternatives=${alternatives}`;
+  async route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, _exclude?: LatLng[], via?: LatLng[]): Promise<Segment[]> {
+    const coords = [from, ...(via ?? []), to].map((p) => `${p.lon},${p.lat}`).join(";");
+    const url = `${OSRM[mode]}/route/v1/driving/${coords}?overview=full&geometries=geojson&steps=true&alternatives=${alternatives && !via?.length}`;
     const res = await this.f(url);
     if (!res.ok) throw new Error(`Routing failed (${res.status})`);
     const data = await res.json();
     if (data.code === "NoRoute") throw new NoRouteError("No route");
     if (data.code !== "Ok") throw new Error(`Routing error: ${data.code}`);
-    return data.routes.map((r: any): Segment => ({
-      mode,
-      durationMin: r.duration / 60,
-      distanceM: r.distance,
-      geometry: r.geometry.coordinates.map(([lon, lat]: [number, number]) => [lat, lon]),
-    }));
+    return data.routes.map((r: any): Segment => {
+      const geometry: [number, number][] = r.geometry.coordinates.map(([lon, lat]: [number, number]) => [lat, lon]);
+      const maneuvers = fromOsrm(osrmSteps(r.legs), cumulativeM(geometry));
+      return { mode, durationMin: r.duration / 60, distanceM: r.distance, geometry, ...(maneuvers.length ? { maneuvers } : {}) };
+    });
+  }
+
+  async walkRow(from: LatLng, targets: LatLng[]): Promise<(number | null)[]> {
+    const coords = [from, ...targets].map((p) => `${p.lon.toFixed(5)},${p.lat.toFixed(5)}`).join(";");
+    const dest = targets.map((_, i) => i + 1).join(";");
+    const res = await this.f(`${OSRM.walk}/table/v1/driving/${coords}?sources=0&destinations=${dest}&annotations=duration`);
+    if (!res.ok) throw new Error(`Routing failed (${res.status})`);
+    const data = await res.json();
+    if (data.code !== "Ok") throw new Error(`Routing error: ${data.code}`);
+    return data.durations[0].map((s: number | null) => (s == null ? null : s / 60));
   }
 
   async row(from: LatLng, targets: LatLng[]): Promise<(number | null)[]> {
@@ -249,18 +293,23 @@ export class FallbackProvider implements RoutingProvider {
     }
     return fn(this.secondary);
   }
-  route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, exclude?: LatLng[]) {
+  route(mode: "walk" | "bike", from: LatLng, to: LatLng, alternatives: boolean, exclude?: LatLng[], via?: LatLng[]) {
     if (mode === "walk") {
       // Pedestrian routing on our own server (no bike preferences apply); public OSRM only if that fails.
-      return this.primary.route(mode, from, to, alternatives).catch((e) => {
+      return this.primary.route(mode, from, to, alternatives, undefined, via).catch((e) => {
         if (e instanceof NoRouteError) throw e;
-        return this.secondary.route(mode, from, to, alternatives);
+        return this.secondary.route(mode, from, to, alternatives, undefined, via);
       });
     }
-    return this.bike((p) => p.route(mode, from, to, alternatives, exclude));
+    return this.bike((p) => p.route(mode, from, to, alternatives, exclude, via));
   }
   row(from: LatLng, targets: LatLng[]) {
     return this.bike((p) => p.row(from, targets));
+  }
+  /** Walking has no preferences: main router first, then the backup; never marks the main router as down. */
+  async walkRow(from: LatLng, targets: LatLng[]): Promise<(number | null)[]> {
+    const ask = (p: RoutingProvider) => (p.walkRow ? p.walkRow(from, targets) : Promise.reject(new Error("no walking matrix")));
+    try { return await ask(this.primary); } catch { return ask(this.secondary); }
   }
   matrix(points: LatLng[]) {
     return this.bike((p) => p.matrix(points));

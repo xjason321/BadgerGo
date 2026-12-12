@@ -10,6 +10,8 @@
     "test": "vitest run",
     "preview": "vite preview",
     "deploy:stats": "wrangler deploy -c wrangler.stats.jsonc",
+    "build:prototype": "tsc --noEmit && vite build --mode prototype",
+    "deploy:prototype": "npm run build:prototype && wrangler deploy -c wrangler.prototype.jsonc",
     "vapid": "node scripts/vapid.mjs"
   },
   "dependencies": {

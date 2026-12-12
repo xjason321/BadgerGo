@@ -6,6 +6,7 @@ import type { Boundary } from "../core/boundary";
 import { maskRings } from "../core/boundary";
 import { dockRing, dockNote, type DockRole, type StopKind } from "../core/dockStatus";
 import type { Place, Plan, Station } from "../core/types";
+import { viaName } from "../core/vias";
 import { dockIcon, dockSize } from "./dockMarker";
 import { unpavedRuns, type UnpavedRun } from "../core/unpaved";
 
@@ -35,6 +36,11 @@ interface Props {
   leg?: [number, number][] | null;
   /** Bump to frame the leg again (e.g. after the rider moved the map). */
   legFocus?: number;
+  /** Navigation: which leg this is (framing happens when it changes, not on every fix), the part already done (drawn faded), the next turn, and the height of the instruction banner over the top of the map. */
+  legKey?: string;
+  legDone?: [number, number][] | null;
+  turnAt?: { lat: number; lon: number } | null;
+  coveredTop?: number;
   /** Show the compass (ride mode). Tapping it faces north and stops following. */
   compass?: boolean;
   /** When the BCycle data was last downloaded (ms), and a way to download it again (allowed once a minute). */
@@ -50,6 +56,10 @@ interface Props {
   onDockAction?: (s: Station, a: DockAction) => void;
   /** A dock was long-pressed. */
   onDockPress?: (s: Station) => void;
+  /** A pass-through point of the route was tapped (index into plan.vias). Without it the points are only drawn. */
+  onViaPress?: (i: number) => void;
+  /** Desktop: a pass-through point was dragged to a new spot. */
+  onMoveVia?: (i: number, lat: number, lon: number) => void;
 }
 
 /** How far each dock is from the route on screen, in metres (straight-line to the nearest part of the route). */
@@ -177,15 +187,19 @@ function popupContent(s: Station, kind?: StopKind, r?: Refresher, acts?: { chain
   return root;
 }
 
-/** Pan so the rider sits in the middle of the part of the map the sheet leaves visible (right whichever way the map is turned). */
-function centerOnMe(m: L.Map, cover: number, me: { lat: number; lon: number }, animate: boolean) {
+/**
+ * Pan so the rider sits in the part of the map the panels leave visible (right whichever way the map is turned): in the
+ * middle, or with `ahead` toward the bottom so more of the road ahead shows, as navigation apps do.
+ */
+function centerOnMe(m: L.Map, cover: number, me: { lat: number; lon: number }, animate: boolean, coverTop = 0, ahead = false) {
   const size = m.getSize();
-  const want = L.point(size.x / 2, (size.y - cover) / 2);
+  const visible = Math.max(80, size.y - cover - coverTop);
+  const want = L.point(size.x / 2, coverTop + visible * (ahead ? 0.7 : 0.5));
   const have = m.latLngToContainerPoint([me.lat, me.lon]);
   m.panBy(have.subtract(want), { animate, duration: 0.4 });
 }
 
-export function MapView({ center, stations, origin, destination, plan, boundary, pin, focus, coveredBottom, coveredLeft = 0, dark = false, onMapClick, onLongPress, onMovePoint, me, follow, leg, legFocus = 0, heading, compass, onUserPan, loadedAt = 0, refreshing = false, onRefresh, chainIds = null, onDockAction, onDockPress }: Props) {
+export function MapView({ center, stations, origin, destination, plan, boundary, pin, focus, coveredBottom, coveredLeft = 0, dark = false, onMapClick, onLongPress, onMovePoint, me, follow, leg, legFocus = 0, legKey = "", legDone = null, turnAt = null, coveredTop = 0, heading, compass, onUserPan, loadedAt = 0, refreshing = false, onRefresh, chainIds = null, onDockAction, onDockPress, onViaPress, onMoveVia }: Props) {
   const el = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
   const stationLayer = useRef(L.layerGroup());
@@ -197,8 +211,20 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
   const pressRef = useRef(onLongPress);
   const moveRef = useRef(onMovePoint);
   const panRef = useRef(onUserPan);
+  const viaPressRef = useRef(onViaPress);
+  viaPressRef.current = onViaPress;
+  const viaMoveRef = useRef(onMoveVia);
+  viaMoveRef.current = onMoveVia;
+  const viasLive = !!onViaPress;
   const meLayer = useRef(L.layerGroup());
   const coverRef = useRef(coveredBottom);
+  const coverTopRef = useRef(coveredTop);
+  coverTopRef.current = coveredTop;
+  const followRef = useRef(follow);
+  followRef.current = follow;
+  const headingRef = useRef(heading);
+  headingRef.current = heading;
+  const arrowEl = useRef<HTMLElement | null>(null);
   const meRef = useRef(me);
   const needle = useRef<HTMLDivElement>(null);
   clickRef.current = onMapClick;
@@ -210,6 +236,7 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
   coverLeftRef.current = coveredLeft;
   meRef.current = me;
   const [zoom, setZoom] = useState(13);
+  const turnArrowRef = useRef<(m: L.Map) => void>(() => {});
 
   // The map is only built with rotation (the leaflet-rotate plugin) while a ride is on. The plugin makes touch zooming and
   // panning clumsy (paths drift off the map, tiles load in blocks), so everyday use runs on plain Leaflet, and the map is
@@ -229,6 +256,11 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
         : {};
       m = L.map(el.current!, { zoomControl: false, tapHold: true, ...opts } as L.MapOptions).setView(lastView.current.center, lastView.current.zoom);
       const mm = m;
+      // A zoom animation finishes on a timer; if the map was rebuilt (navigation starting or ending) in the meantime,
+      // Leaflet would touch panes that are gone and throw. Skip the finish for a removed map.
+      const internals = mm as unknown as { _onZoomTransitionEnd: () => void; _mapPane?: HTMLElement };
+      const finishZoom = internals._onZoomTransitionEnd;
+      internals._onZoomTransitionEnd = function (this: typeof internals) { if (this._mapPane) finishZoom.call(this); };
       L.control.zoom({ position: "topright" }).addTo(mm);
       // The bottom sheet covers part of the map on phones, so the +/- buttons zoom around the middle of the
       // part you can actually see, not around the middle of the whole map.
@@ -251,7 +283,7 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
       mm.getPane("mask")!.style.pointerEvents = "none";
       boundaryLayer.current.addTo(mm);
       // The compass needle always points at true north: it turns by the map's bearing (set directly, no React re-render per frame).
-      mm.on("rotate", () => { if (needle.current) needle.current.style.transform = `rotate(${mm.getBearing()}deg)`; });
+      mm.on("rotate", () => { if (needle.current) needle.current.style.transform = `rotate(${mm.getBearing()}deg)`; turnArrowRef.current(mm); });
       mm.on("dragstart", () => panRef.current?.()); // the rider moved the map themselves: stop following
       stationLayer.current.addTo(mm);
       routeLayer.current.addTo(mm);
@@ -364,7 +396,7 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
     if (destination) mk("destination", destination, "#dc2626", "End");
   }, [origin, destination]);
 
-  // Ride mode: highlight the current leg and frame it together with the rider's dot.
+  // Navigation: highlight what is left of the current leg (and fade what's done), mark the next turn.
   const legLayer = useRef(L.layerGroup());
   useEffect(() => {
     const m = map.current;
@@ -372,13 +404,26 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
     g.clearLayers();
     if (!m || !leg || leg.length < 2) return;
     if (!m.hasLayer(g)) g.addTo(m);
+    if (legDone && legDone.length > 1) L.polyline(legDone, { color: "#64748b", weight: 6, opacity: 0.55, lineCap: "round", interactive: false }).addTo(g);
     L.polyline(leg, { color: "#0b3b25", weight: 11, opacity: 0.85, lineCap: "round", interactive: false }).addTo(g);
     L.polyline(leg, { color: "#b8f23a", weight: 6, opacity: 1, lineCap: "round", interactive: false }).addTo(g);
+    if (turnAt) {
+      L.marker([turnAt.lat, turnAt.lon], {
+        interactive: false, keyboard: false, zIndexOffset: 2000,
+        icon: L.divIcon({ className: "", iconSize: [16, 16], iconAnchor: [8, 8], html: '<div class="turn-dot"></div>' }),
+      }).addTo(g);
+    }
+  }, [leg, legDone, turnAt, mapGen]);
+  // Frame the leg with the rider when it starts (or on request), unless the map is following the rider.
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !leg || leg.length < 2 || followRef.current) return;
     const b = L.latLngBounds(leg);
+    if (legDone?.length) b.extend(L.latLngBounds(legDone));
     if (meRef.current) b.extend([meRef.current.lat, meRef.current.lon]);
-    m.fitBounds(b, { paddingTopLeft: [28, 70], paddingBottomRight: [28, coverRef.current + 28], maxZoom: 18, animate: true });
+    m.fitBounds(b, { paddingTopLeft: [28, coverTopRef.current + 20], paddingBottomRight: [28, coverRef.current + 28], maxZoom: 18, animate: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [leg, legFocus, mapGen]);
+  }, [legKey, legFocus, mapGen]);
   useEffect(() => { if (!leg) legLayer.current.clearLayers(); }, [leg]);
   // The bottom panel grew or shrank (the bike timer appearing, say): frame the leg again so it stays clear of it.
   const lastCover = useRef(coveredBottom);
@@ -386,10 +431,10 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
     const m = map.current;
     const moved = Math.abs(coveredBottom - lastCover.current) > 8;
     lastCover.current = coveredBottom;
-    if (!m || !leg || leg.length < 2 || !moved) return;
+    if (!m || !leg || leg.length < 2 || !moved || followRef.current) return;
     const b = L.latLngBounds(leg);
     if (meRef.current) b.extend([meRef.current.lat, meRef.current.lon]);
-    m.fitBounds(b, { paddingTopLeft: [28, 70], paddingBottomRight: [28, coveredBottom + 28], maxZoom: 18, animate: true });
+    m.fitBounds(b, { paddingTopLeft: [28, coverTopRef.current + 20], paddingBottomRight: [28, coveredBottom + 28], maxZoom: 18, animate: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coveredBottom]);
 
@@ -401,17 +446,30 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
     if (!m || !me) return;
     if (!m.hasLayer(g)) g.addTo(m);
     if (me.accuracy && me.accuracy < 200) L.circle([me.lat, me.lon], { radius: me.accuracy, stroke: false, fillColor: "#2563eb", fillOpacity: 0.12, interactive: false }).addTo(g);
-    L.marker([me.lat, me.lon], {
+    // With a heading, the dot gets a pointer showing which way the rider faces (turned on screen by the map's own bearing).
+    const pointer = heading != null ? '<div class="me-cone"></div>' : "";
+    const mk = L.marker([me.lat, me.lon], {
       interactive: false, keyboard: false, zIndexOffset: 3000,
-      icon: L.divIcon({ className: "", iconSize: [22, 22], iconAnchor: [11, 11], html: '<div class="me-dot"></div>' }),
+      icon: L.divIcon({ className: "", iconSize: [44, 44], iconAnchor: [22, 22], html: `<div class="me-wrap">${pointer}<div class="me-dot"></div></div>` }),
     }).addTo(g);
+    arrowEl.current = (mk.getElement()?.querySelector(".me-wrap") as HTMLElement | null) ?? null;
+    turnArrow(m);
     if (follow) {
-      // Put the rider in the middle of the part of the map the sheet leaves visible (works whichever way the map is turned).
+      // Put the rider in the part of the map the panels leave visible, lower down so the road ahead shows.
       const z = Math.max(m.getZoom(), 17);
       if (z !== m.getZoom()) m.setZoom(z, { animate: false });
-      centerOnMe(m, coverRef.current, me, true);
+      centerOnMe(m, coverRef.current, me, true, coverTopRef.current, !!compass);
     }
-  }, [me, follow, mapGen]);
+  }, [me, follow, mapGen, heading != null]); // eslint-disable-line react-hooks/exhaustive-deps
+  turnArrowRef.current = (m: L.Map) => turnArrow(m);
+  /** Point the rider's marker: heading on the compass, plus however far the map itself is turned. */
+  const turnArrow = (m: L.Map) => {
+    const el = arrowEl.current, h = headingRef.current;
+    if (!el || h == null) return;
+    const bearing = typeof m.getBearing === "function" ? m.getBearing() : 0;
+    el.style.transform = `rotate(${(h + bearing) % 360}deg)`;
+  };
+  useEffect(() => { if (map.current) turnArrow(map.current); }, [heading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Turn the map so "up" is the direction the rider faces. A per-frame ease (about 120 ms time constant) glides toward each
   // new heading by the shortest way round, so sensor jitter and big swings both look smooth. North-up again when ride mode ends.
@@ -440,7 +498,8 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
       }
       t.last = now;
       mm.setBearing(t.cur, { animate: false });
-      if (meRef.current) centerOnMe(mm, coverRef.current, meRef.current, false); // turning pivots on the map centre, so keep the rider in place
+      if (meRef.current) centerOnMe(mm, coverRef.current, meRef.current, false, coverTopRef.current, true); // turning pivots on the map centre, so keep the rider in place
+      turnArrow(mm);
     };
     t.raf = requestAnimationFrame(step);
   }, [heading, follow, me, mapGen]);
@@ -489,6 +548,26 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
       }
     });
     if (plan.walkFromDock.geometry.length) lines.push(L.polyline(plan.walkFromDock.geometry, walk).addTo(g));
+    // Pass-through points: numbered diamonds. Tap one to remove it; with a mouse, drag it to move it.
+    const desktop = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+    plan.vias?.forEach((v, i) => {
+      const drag = viasLive && desktop && !!viaMoveRef.current;
+      const m = L.marker([v.lat, v.lon], {
+        icon: L.divIcon({ className: "", iconSize: [24, 24], iconAnchor: [12, 12], html: `<div class="via-pin"><span>${i + 1}</span></div>` }),
+        zIndexOffset: 1500,
+        interactive: viasLive,
+        keyboard: viasLive,
+        draggable: drag,
+        autoPan: drag,
+      });
+      if (viasLive) {
+        m.bindTooltip(textEl(`Pass through: ${viaName(v)}${drag ? " (drag to move, click to remove)" : ""}`), { direction: "top", offset: [0, -12] });
+        m.on("click", () => viaPressRef.current?.(i));
+        m.on("contextmenu", (e: L.LeafletMouseEvent) => { L.DomEvent.stop(e); viaPressRef.current?.(i); });
+        if (drag) m.on("dragend", () => { const ll = m.getLatLng(); viaMoveRef.current?.(i, ll.lat, ll.lng); });
+      }
+      m.addTo(g);
+    });
     // Name the swap stops right on the map.
     plan.stations.forEach((s, i) => {
       if (i > 0 && i < plan.stations.length - 1) {
@@ -506,7 +585,7 @@ export function MapView({ center, stations, origin, destination, plan, boundary,
         paddingBottomRight: [0, coverRef.current],
       });
     }
-  }, [plan, dark]);
+  }, [plan, dark, viasLive]);
 
   // The route cards slide in after the route is drawn and change how much of the map is covered, so re-centre
   // the route in what's left, until the rider moves the map themselves.

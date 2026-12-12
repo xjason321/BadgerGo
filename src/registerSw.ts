@@ -6,5 +6,5 @@
 export function registerSw() {
   if (!("serviceWorker" in navigator)) return;
   if (!import.meta.env.PROD && !location.search.includes("sw=1")) return;
-  window.addEventListener("load", () => { navigator.serviceWorker.register("/sw.js").catch(() => {}); });
+  window.addEventListener("load", () => { navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {}); });
 }

@@ -85,11 +85,14 @@ export function useBikeTimer(end: EndDockLive | null = null) {
     void askNotifyPermission().then((s) => { setNotify(s); if (before !== "on" && s === "on") countUse("alerts_on"); });
   }, []);
 
-  /** `usedMin`: minutes of the free window already gone (the rider unlocked this bike earlier). */
-  const start = useCallback((usedMin = 0) => {
-    primeAudio(); // this runs from the rider's tap, which is what lets the beeps play later
+  /**
+   * `usedMin`: minutes of the free window already gone (the rider unlocked this bike earlier). `auto`: started by
+   * navigation rather than a tap, so don't ask for notification permission (browsers refuse or hide prompts without one).
+   */
+  const start = useCallback((usedMin = 0, auto = false) => {
+    primeAudio(); // from the rider's tap, this is what lets the beeps play later
     countUse("timer_start");
-    askNotify(); // ...and what lets the browser ask about notifications
+    if (!auto) askNotify(); // ...and what lets the browser ask about notifications
     const now0 = Date.now();
     const t = now0 - Math.max(0, usedMin) * 60_000;
     lastSec.current = Math.floor((now0 - t) / 1000);

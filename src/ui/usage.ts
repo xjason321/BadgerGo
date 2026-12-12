@@ -17,6 +17,8 @@ const ENDPOINT = "/api/usage";
 export function usageCountingOn(): boolean {
   if (typeof navigator === "undefined") return false;
   const n = navigator as Navigator & { globalPrivacyControl?: boolean };
+  // The prototype build (badgergo.app/prototype) shares the site's counter: keep its test traffic out of the numbers.
+  if (import.meta.env.MODE === "prototype") return false;
   return !n.webdriver && n.globalPrivacyControl !== true && n.doNotTrack !== "1";
 }
 

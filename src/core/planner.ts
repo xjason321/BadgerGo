@@ -1,11 +1,12 @@
-import { SWAP_MINUTES } from "../config";
+import { HANDLING_MINUTES, SWAP_HASSLE_MINUTES, SWAP_MINUTES } from "../config";
 import { haversine } from "./geo";
 import { isMyBike, myBikeStation, NO_WALK } from "./myBike";
 import { overageCost } from "./pricing";
 import { exposureM } from "./roads";
 import { RIDE_SPEED_KPH } from "../config";
 import type { RoutingProvider } from "./routing";
-import { STUDENT_PLAN, type LatLng, type Plan, type PricingPlan, type Segment, type Station } from "./types";
+import { STUDENT_PLAN, type LatLng, type Plan, type PricingPlan, type Segment, type Station, type Via, type ViaPoint } from "./types";
+import { assignHops, viasOfHop } from "./vias";
 
 export interface PlanOptions {
   /** Longest single ride between docks you want, in minutes. */
@@ -40,7 +41,36 @@ export interface PlanOptions {
    * Called with each real ride before it is used. Return a replacement (e.g. re-routed to avoid
    * something) or throw to drop every plan that uses this ride.
    */
-  refineRide?: (ride: Segment, from: LatLng, to: LatLng) => Promise<Segment>;
+  refineRide?: (ride: Segment, from: LatLng, to: LatLng, via?: LatLng[]) => Promise<Segment>;
+  /** How many docks near each end get a real walking time before the best `candidatesPerEnd` are kept (default 8). */
+  candidatePool?: number;
+  /** Told what the search is doing, for a status line. */
+  onProgress?: (what: string) => void;
+}
+
+/**
+ * Ranking only: minutes of "risk" for stopping at a dock that may not work out when you get there. One bike left (it may
+ * be taken, or broken) or one open dock (someone may beat you to it) is a real gamble; two is a small one.
+ */
+export function availabilityRisk(s: Station, role: "start" | "swap" | "end"): number {
+  if (isMyBike(s)) return 0;
+  const n = role === "start" ? (s.isRenting ? s.bikesAvailable : 0) : (s.isReturning ? s.docksAvailable : 0);
+  return n <= 1 ? 3 : n === 2 ? 1 : 0;
+}
+
+/** Risk minutes for every stop of a chain (pick-up, swaps, drop-off). */
+export function chainRisk(path: Station[]): number {
+  return path.reduce((sum, s, i) => sum + availabilityRisk(s, i === 0 ? "start" : i === path.length - 1 ? "end" : "swap"), 0);
+}
+
+/**
+ * What a plan "feels like" in minutes, for ranking: the trip time plus a hassle allowance per swap, the dock-availability
+ * risk, and the unlock/dock handling the trip time leaves out. Never shown as a time.
+ */
+export function effortMinutes(p: Plan): number {
+  if (p.walkOnly || !p.stations.length) return p.totalMinutes;
+  const swaps = Math.max(0, p.stations.length - 2);
+  return p.totalMinutes + swaps * SWAP_HASSLE_MINUTES + chainRisk(p.stations) + HANDLING_MINUTES;
 }
 
 export function nearestStations(
@@ -76,7 +106,7 @@ export function corridorDocks(
   const dy = destination.lat - origin.lat;
   const len2 = dx * dx + dy * dy || 1;
   const scored = stations
-    .filter((s) => s.isReturning && s.docksAvailable > 0 && !exclude.has(s.id))
+    .filter((s) => s.isReturning && s.isRenting && s.docksAvailable > 0 && !exclude.has(s.id))
     .map((s) => ({
       s,
       t: ((s.lon - origin.lon) * cosLat * dx + (s.lat - origin.lat) * dy) / len2, // 0 = start, 1 = end
@@ -123,6 +153,7 @@ export function nextStops(
       (c) =>
         c.id !== from.id &&
         c.isReturning &&
+        c.isRenting && // you dock here and rent the next bike here
         c.docksAvailable > 0 &&
         haversine(c, to) < toDest - 100 && // must make progress
         haversine(from, c) / RIDE_M_PER_MIN <= limitMin, // can't be faster than a straight line
@@ -206,16 +237,47 @@ export async function planRoutes(
   const budget = opts.maxExpansions ?? 40;
 
   const maxWalk = opts.maxWalkMinutes ?? 20;
-  // The k nearest usable docks, dropping any that are an unreasonable walk away.
-  const near = (to: LatLng, usable: (s: Station) => boolean) => {
-    const all = nearestStations(stations, to, k, usable);
-    const close = all.filter((s) => walkEstimate(to, s) <= maxWalk);
-    return close.length ? close : all;
+  const poolSize = Math.max(k, opts.candidatePool ?? 8);
+  const say = (what: string) => { try { opts.onProgress?.(what); } catch { /* status only */ } };
+  /**
+   * Pick-up / drop-off candidates. The nearest docks in a straight line can be a long walk (a lake, a river, a rail line
+   * or a dead-end in the way) or point the wrong way, so: take a wider pool, time the real walks in one matrix request,
+   * and keep the docks best for walk + the ride still to go (plus availability risk). With room for two or more, the closest
+   * walk always stays in.
+   */
+  const choose = async (anchor: LatLng, far: LatLng, usable: (s: Station) => boolean, role: "start" | "end") => {
+    const pool = nearestStations(stations, anchor, poolSize, usable);
+    let real: (number | null)[] | null = null;
+    if (provider.walkRow && pool.length) {
+      try { real = await provider.walkRow(anchor, pool); } catch { real = null; }
+      if (real && real.every((v) => v == null)) real = null; // a matrix of nothing tells us nothing
+    }
+    const scored = pool
+      .map((s, i) => {
+        const w = real ? real[i] ?? Infinity : walkEstimate(anchor, s);
+        return { s, w, score: w + (haversine(s, far) * ROAD_FACTOR) / RIDE_M_PER_MIN + availabilityRisk(s, role) };
+      })
+      .filter((x) => Number.isFinite(x.w));
+    const close = scored.filter((x) => x.w <= maxWalk);
+    const list = close.length ? close : [...scored].sort((a, b) => a.w - b.w).slice(0, k);
+    const best = [...list].sort((a, b) => a.score - b.score).slice(0, k);
+    const nearest = [...list].sort((a, b) => a.w - b.w)[0];
+    if (k >= 2 && nearest && !best.includes(nearest)) best[best.length - 1] = nearest;
+    return best;
   };
-  const starts = opts.startWithBike ? [myBikeStation(origin)] : near(origin, (s) => s.isRenting && s.bikesAvailable > 0);
-  const ends = near(destination, (s) => s.isReturning && s.docksAvailable > 0);
+  say("Checking walks to nearby docks…");
+  const [startPicks, endPicks] = await Promise.all([
+    opts.startWithBike ? Promise.resolve([{ s: myBikeStation(origin), w: 0 }]) : choose(origin, destination, (s) => s.isRenting && s.bikesAvailable > 0, "start"),
+    choose(destination, origin, (s) => s.isReturning && s.docksAvailable > 0, "end"),
+  ]);
+  const starts = startPicks.map((x) => x.s);
+  const ends = endPicks.map((x) => x.s);
   if (!starts.length) throw new Error("No docks with available bikes found.");
   if (!ends.length) throw new Error("No docks with open spaces found.");
+  const walkInOf = new Map(startPicks.map((x) => [x.s.id, x.w]));
+  const walkOutOf = new Map(endPicks.map((x) => [x.s.id, x.w]));
+  const walkIn = (s: Station) => walkInOf.get(s.id) ?? walkEstimate(origin, s);
+  const walkOut = (s: Station) => walkOutOf.get(s.id) ?? walkEstimate(s, destination);
   const endIds = new Set(ends.map((e) => e.id));
 
   // Bike minutes from a dock to its next-stop candidates plus every drop-off dock (cached per dock).
@@ -261,12 +323,12 @@ export async function planRoutes(
     const W = 1.6;
     const priority = (s: State) => s.g + W * h(s.dock);
     const optimistic = (s: State) => s.g + h(s.dock);
-    const walkIn = walkEstimate(origin, start);
+    const walkToStart = walkIn(start);
 
     while (open.length && expansions < budget) {
       open.sort((a, b) => priority(a) - priority(b));
       const cur = open.shift()!;
-      if (walkIn + optimistic(cur) > bestTotal + SLACK_MIN) continue; // can't beat what we have
+      if (walkToStart + optimistic(cur) > bestTotal + SLACK_MIN) continue; // can't beat what we have
       expansions++;
       const { times } = await timesFrom(cur.dock);
       for (const [id, t] of times) {
@@ -287,7 +349,7 @@ export async function planRoutes(
               legs,
               cost: legs.reduce((c, l, i) => c + costFor(l, i === 0), 0),
               withinLimit: legs.every((l, i) => l <= limitFor(i === 0)),
-              score: walkIn + total + walkEstimate(to, destination),
+              score: walkToStart + total + walkOut(to),
             };
             if (first) directs.push(chain);
             if (!first || chain.withinLimit) {
@@ -302,7 +364,7 @@ export async function planRoutes(
           const g = cur.g + t + swapMin;
           if (g >= (bestG.get(id) ?? Infinity) - 1e-9) continue; // reached sooner another way
           const next: State = { dock: to, g, path: [...cur.path, to], legs: [...cur.legs, t] };
-          if (walkIn + optimistic(next) > bestTotal + SLACK_MIN) continue; // can't beat what we have
+          if (walkToStart + optimistic(next) > bestTotal + SLACK_MIN) continue; // can't beat what we have
           bestG.set(id, g);
           visited.set(id, to);
           open.push(next);
@@ -311,10 +373,14 @@ export async function planRoutes(
     }
     found.push(...bestPerEnd.values());
   };
-  for (const s of starts) await search(s);
+  say("Looking for swap stops on the way…");
+  // The pick-up docks are searched side by side (each search is still one request at a time).
+  await Promise.all(starts.map((s) => search(s)));
 
+  // Same order as rankPlans: within the limit, cheapest, then least effort (time + swap hassle + dock risk).
+  const effort = (c: Chain) => c.score + (c.path.length - 2) * SWAP_HASSLE_MINUTES + chainRisk(c.path);
   const rank = (a: Chain, b: Chain) =>
-    Number(b.withinLimit) - Number(a.withinLimit) || a.cost - b.cost || a.score - b.score;
+    Number(b.withinLimit) - Number(a.withinLimit) || a.cost - b.cost || effort(a) - effort(b);
 
   // Check: is there a faster route the quick search missed? Try every combination of up to
   // `verifySwaps` swaps among the docks it visited plus those near the line, all timed in one
@@ -330,7 +396,6 @@ export async function planRoutes(
       const idx = new Map(nodes.map((n, i) => [n.id, i]));
       const T = (await provider.matrix(nodes)).map((row) => row.map((v) => (v == null ? null : v * factor)));
       const mid = [...pool.values()].map((n) => idx.get(n.id)!);
-      const walkIn = (s: Station) => walkEstimate(origin, s);
       const best = new Map<string, Chain>();
       const consider = (ids: number[]) => {
         const legs: number[] = [];
@@ -346,7 +411,7 @@ export async function planRoutes(
           legs,
           cost: 0,
           withinLimit: true,
-          score: walkIn(path[0]) + legs.reduce((a, b) => a + b, 0) + (path.length - 2) * swapMin + walkEstimate(last, destination),
+          score: walkIn(path[0]) + legs.reduce((a, b) => a + b, 0) + (path.length - 2) * swapMin + walkOut(last),
         };
         const key = `${path[0].id}>${last.id}`;
         const prev = best.get(key);
@@ -393,6 +458,7 @@ export async function planRoutes(
     picked.push(bestDirect);
   }
 
+  say("Routing the best options…");
   // Real routes for the picked chains. Cache so shared docks / hops are only routed once.
   const walkCache = new Map<string, Promise<Segment>>();
   const walk = (from: LatLng, to: LatLng, key: string) => {
@@ -521,7 +587,8 @@ export async function planRoutes(
 
 /**
  * Build one plan from docks the rider picked: walk -> ride -> (swap -> ride)* -> walk.
- * `chain` is pick-up, any swap docks, drop-off. Throws when any leg can't be routed.
+ * `chain` is pick-up, any swap docks, drop-off. `vias` are points the route must pass through, in trip order; each is
+ * routed as part of the hop (walk or ride) it fits best. Throws when any leg can't be routed.
  */
 export async function buildCustomPlan(
   origin: LatLng,
@@ -529,6 +596,7 @@ export async function buildCustomPlan(
   chain: Station[],
   provider: RoutingProvider,
   opts: Pick<PlanOptions, "maxRideMinutes" | "pricing" | "swapMinutes" | "refineRide" | "startMinutesLeft">,
+  vias: ViaPoint[] = [],
 ): Promise<Plan> {
   if (chain.length < 2) throw new Error("A route needs a pick-up and a drop-off dock.");
   const pricing = opts.pricing ?? STUDENT_PLAN;
@@ -540,13 +608,16 @@ export async function buildCustomPlan(
   const start = chain[0];
   const left = isMyBike(start) ? Math.max(0, Math.min(opts.startMinutesLeft ?? pricing.freeMinutes, pricing.freeMinutes)) : null;
   const last = chain[chain.length - 1];
+  const hops = assignHops([origin, ...chain, destination], vias, isMyBike(start) ? 1 : 0);
+  const placed: Via[] = vias.map((v, i) => ({ lat: v.lat, lon: v.lon, ...(v.label ? { label: v.label } : {}), hop: hops[i] }));
+  const on = (hop: number) => { const p = viasOfHop(placed, hop); return p.length ? p : undefined; };
   const [walkTo, walkFrom, ...rides] = await Promise.all([
-    isMyBike(start) ? Promise.resolve(NO_WALK) : provider.route("walk", origin, start, false).then((r) => first(r, "walking")),
-    provider.route("walk", last, destination, false).then((r) => first(r, "walking")),
+    isMyBike(start) ? Promise.resolve(NO_WALK) : provider.route("walk", origin, start, false, undefined, on(0)).then((r) => first(r, "walking")),
+    provider.route("walk", last, destination, false, undefined, on(chain.length)).then((r) => first(r, "walking")),
     ...chain.slice(1).map((to, i) =>
-      provider.route("bike", chain[i], to, false).then(async (r) => {
+      provider.route("bike", chain[i], to, false, undefined, on(i + 1)).then(async (r) => {
         const seg = first(r, "bike");
-        return opts.refineRide ? opts.refineRide(seg, chain[i], to) : seg;
+        return opts.refineRide ? opts.refineRide(seg, chain[i], to, on(i + 1)) : seg;
       }),
     ),
   ]);
@@ -570,6 +641,7 @@ export async function buildCustomPlan(
     directRideMinutes: null,
     detourMinutes: 0,
     label: `Custom route · ${kind}`,
+    ...(placed.length ? { vias: placed } : {}),
   };
 }
 
@@ -600,7 +672,7 @@ export function rankPlans(plans: Plan[], trafficLevel?: number): Plan[] {
         Number(y.withinLimit) - Number(x.withinLimit) ||
         x.overageCost - y.overageCost ||
         dirty(x) - dirty(y) ||
-        x.totalMinutes - y.totalMinutes,
+        effortMinutes(x) - effortMinutes(y),
     )
     .map((p, i) => {
       const swapsUsed = p.stations.length - 2;
@@ -629,4 +701,35 @@ export function walkOnlyPlan(walk: Segment): Plan {
     label: "Walk · Straight to your destination",
     walkOnly: true,
   };
+}
+
+/**
+ * Drop routes another one beats on every count, so the list only shows real choices: one that is at least as quick
+ * (within half a minute), no dearer, no more swaps, no more walking (within a minute), no riskier docks, as well protected
+ * from traffic (when known) and as within-limit. `plans` must already be ranked; the better-ranked of two equals stays.
+ */
+export function pruneDominated(plans: Plan[]): Plan[] {
+  const swaps = (p: Plan) => Math.max(0, p.stations.length - 2);
+  const walk = (p: Plan) => p.walkToDock.durationMin + p.walkFromDock.durationMin;
+  const prot = (p: Plan) => {
+    const b = p.roads?.breakdown;
+    return b && b.totalM ? (b.byKind[0] + b.byKind[1] + b.byKind[2]) / b.totalM : null;
+  };
+  const beats = (a: Plan, b: Plan) => {
+    if (a.walkOnly || b.walkOnly) return false; // the walk is its own kind of option
+    if (b.id === "custom" || b.id === "shared") return false; // the rider's own picks always stay
+    const pa = prot(a), pb = prot(b);
+    return (
+      (a.withinLimit || !b.withinLimit) &&
+      a.overageCost <= b.overageCost &&
+      a.totalMinutes <= b.totalMinutes + 0.5 &&
+      swaps(a) <= swaps(b) &&
+      walk(a) <= walk(b) + 1 &&
+      chainRisk(a.stations) <= chainRisk(b.stations) &&
+      (pa == null || pb == null || pa >= pb - 0.05)
+    );
+  };
+  const kept: Plan[] = [];
+  for (const p of plans) if (!kept.some((k) => beats(k, p))) kept.push(p);
+  return kept;
 }

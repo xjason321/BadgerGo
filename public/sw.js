@@ -1,8 +1,14 @@
 /* BadgerGo service worker: opens the app and shows the map with a weak or missing signal.
    Only fetches that are safe to reuse are cached. Routing, dock counts, weather and search always go to the network. */
 const VERSION = "v1";
-const APP = `badgergo-app-${VERSION}`;
-const TILES = `badgergo-tiles-${VERSION}`;
+/**
+ * Where this copy of the app lives: "/" for the site, "/prototype/" for the test build. The two share an origin, so
+ * each keeps its own caches (the site's names are unchanged) and only clears out its own old ones.
+ */
+const BASE = (() => { try { return new URL(self.registration.scope).pathname || "/"; } catch { return "/"; } })();
+const PREFIX = BASE === "/" ? "badgergo-" : `badgergo${BASE.replace(/\//g, "_")}`;
+const APP = `${PREFIX}app-${VERSION}`;
+const TILES = `${PREFIX}tiles-${VERSION}`;
 const MAX_TILES = 600;
 /** Same-site files (each deploy adds new hashed ones): keep the newest this many. */
 const MAX_APP = 80;
@@ -13,7 +19,8 @@ const keep = (c, req, r) => c.put(req, r).catch(() => {});
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (![APP, TILES].includes(k)) await caches.delete(k);
+    const mine = (k) => (BASE === "/" ? k.startsWith("badgergo-") || !k.startsWith("badgergo") : k.startsWith(PREFIX));
+    for (const k of await caches.keys()) if (mine(k) && ![APP, TILES].includes(k)) await caches.delete(k);
     await self.clients.claim();
   })());
 });
@@ -21,7 +28,7 @@ self.addEventListener("activate", (e) => {
 async function trim(name, max) {
   const c = await caches.open(name);
   const keys = await c.keys();
-  for (let i = 0; i < keys.length - max; i++) if (!(name === APP && new URL(keys[i].url).pathname === "/")) await c.delete(keys[i]);
+  for (let i = 0; i < keys.length - max; i++) if (!(name === APP && new URL(keys[i].url).pathname === BASE)) await c.delete(keys[i]);
 }
 
 /** Serve the cached copy now and refresh it in the background. */
@@ -40,10 +47,10 @@ async function page(req) {
   const c = await caches.open(APP);
   try {
     const r = await Promise.race([fetch(req), new Promise((_, no) => setTimeout(() => no(new Error("slow")), 4000))]);
-    if (r.status === 200) keep(c, "/", r.clone());
+    if (r.status === 200) keep(c, BASE, r.clone());
     return r;
   } catch {
-    return (await c.match("/")) || Response.error();
+    return (await c.match(BASE)) || Response.error();
   }
 }
 
@@ -63,6 +70,8 @@ self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
+  // Video (the keep-the-screen-on clip) is fetched in byte ranges, which Safari needs answered as ranges: leave it to the network.
+  if (req.headers?.has?.("range") || url.pathname.endsWith(".mp4")) return;
   // The usage dashboard and its live numbers are never kept: an old copy of the numbers is wrong, and the dashboard page must not replace the saved app page.
   if (url.origin === location.origin && (url.pathname.startsWith("/api/") || url.pathname === "/analytics" || url.pathname === "/analytics.html")) return;
   if (req.mode === "navigate" && url.origin === location.origin) return e.respondWith(page(req));
@@ -83,10 +92,10 @@ self.addEventListener("notificationclick", (e) => {
       } catch { /* the server also stops after 3 hours */ }
       for (const old of await self.registration.getNotifications()) old.close();
       if (wins.length) { for (const w of wins) w.postMessage({ type: "timer-stop" }); return; }
-      return self.clients.openWindow("/?stopTimer=1");
+      return self.clients.openWindow(`${BASE}?stopTimer=1`);
     }
     if (wins.length) return wins[0].focus();
-    return self.clients.openWindow("/");
+    return self.clients.openWindow(BASE);
   })());
 });
 
@@ -103,8 +112,8 @@ self.addEventListener("push", (e) => {
     const open = wins.some((w) => w.visibilityState === "visible"); // the app is on screen: it beeps and speaks itself
     const loud = n.alert === true && !open;
     await self.registration.showNotification(n.title, {
-      body: typeof n.body === "string" ? n.body : "", tag, icon: "/icon-192.png", badge: "/icon-192.png",
-      silent: !loud, renotify: loud, ...(loud ? { vibrate: [250, 120, 250] } : {}), data: { url: "/" },
+      body: typeof n.body === "string" ? n.body : "", tag, icon: `${BASE}icon-192.png`, badge: `${BASE}icon-192.png`,
+      silent: !loud, renotify: loud, ...(loud ? { vibrate: [250, 120, 250] } : {}), data: { url: BASE },
       actions: [{ action: "stop", title: "I\u2019ve docked" }],
     });
     if (open && !n.alert) for (const old of await self.registration.getNotifications({ tag })) old.close();

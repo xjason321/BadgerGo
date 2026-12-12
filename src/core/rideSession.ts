@@ -22,6 +22,18 @@ const isPlace = (p: unknown): p is Place => !!p && Number.isFinite((p as Place).
 /** Keep the plan lean: road-type analysis is large and not needed to ride. */
 export const slim = (plan: Plan): Plan => { const { roads: _roads, ...rest } = plan; return rest as Plan; };
 
+const isManeuver = (m: unknown) => !!m && Number.isFinite((m as { type?: unknown }).type) && Number.isInteger((m as { begin?: unknown }).begin) && typeof (m as { instruction?: unknown }).instruction === "string";
+/** Turn instructions saved by this or an older version: keep them only when they're whole (navigation works them out from the line otherwise). */
+function cleanSeg<T extends { maneuvers?: unknown; walkBefore?: unknown; walkAfter?: unknown }>(seg: T): T {
+  const out = { ...seg };
+  if (out.maneuvers !== undefined && !(Array.isArray(out.maneuvers) && out.maneuvers.every(isManeuver))) delete out.maneuvers;
+  if (out.walkBefore && !isSeg(out.walkBefore)) delete out.walkBefore;
+  if (out.walkAfter && !isSeg(out.walkAfter)) delete out.walkAfter;
+  if (out.walkBefore) out.walkBefore = cleanSeg(out.walkBefore as T);
+  if (out.walkAfter) out.walkAfter = cleanSeg(out.walkAfter as T);
+  return out;
+}
+
 export function saveSession(s: Session, store: Store | undefined = def()) {
   try { store?.setItem(KEY, JSON.stringify({ ...s, plan: slim(s.plan) })); } catch { /* storage full or blocked */ }
 }
@@ -36,6 +48,7 @@ export function readSession(now = Date.now(), store: Store | undefined = def()):
     if (!raw || !isPlan(raw.plan) || !isPlace(raw.origin) || !isPlace(raw.destination)) return null;
     if (!Number.isInteger(raw.index) || raw.index < 0) return null;
     if (!Number.isFinite(raw.savedAt) || now - raw.savedAt > MAX_AGE_MS || raw.savedAt > now + 60_000) return null;
-    return raw as Session;
+    const plan: Plan = { ...raw.plan, walkToDock: cleanSeg(raw.plan.walkToDock), walkFromDock: cleanSeg(raw.plan.walkFromDock), rides: raw.plan.rides.map(cleanSeg) };
+    return { ...raw, plan } as Session;
   } catch { return null; }
 }

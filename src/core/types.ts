@@ -1,3 +1,5 @@
+import type { Maneuver } from "./maneuvers";
+
 export interface LatLng { lat: number; lon: number }
 
 export interface Station extends LatLng {
@@ -14,6 +16,11 @@ export interface Station extends LatLng {
 
 export interface Place extends LatLng { label: string }
 
+/** A spot the rider wants the route to go through without stopping ("Pass through here"). */
+export interface ViaPoint extends LatLng { label?: string }
+/** A pass-through point on a built route. `hop` is the part of the trip it is on: 0 = walk to the first dock, 1.. = the rides, last = walk to the destination. */
+export interface Via extends ViaPoint { hop: number }
+
 /** One routed segment (walking or riding). Geometry is [lat, lon] pairs. */
 export interface Segment {
   mode: "walk" | "bike";
@@ -22,6 +29,8 @@ export interface Segment {
   geometry: [number, number][];
   /** Encoded polyline6 as returned by Valhalla (used to look up road types). */
   shape?: string;
+  /** Turn-by-turn instructions along `geometry`, when the router sent them. */
+  maneuvers?: Maneuver[];
   /** A short stretch walked with the bike before / after the ride (e.g. to skip a one-way loop). Its time is included in `durationMin`. */
   walkBefore?: Segment;
   walkAfter?: Segment;
@@ -60,6 +69,8 @@ export interface Plan {
   startMinutesLeft?: number;
   /** Road types along the rides. Filled in after planning when the router supports it. */
   roads?: PlanRoads;
+  /** Points the rider asked the route to pass through, in trip order (custom routes only). */
+  vias?: Via[];
 }
 
 /** Road-type preferences. All are soft: they steer the router, they don't hard-block roads. */

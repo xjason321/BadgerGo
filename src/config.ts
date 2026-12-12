@@ -22,3 +22,11 @@ export const RIDE_SPEED_KPH = 15;
 /** Minutes allowed for docking and re-renting a bike at a swap stop. */
 export const SWAP_MINUTES = 2;
 
+
+/**
+ * Ranking only (never shown as time): how many minutes of riding a rider would trade to skip one swap
+ * (finding the dock, docking, re-renting in the app, the chance the next bike has a problem).
+ */
+export const SWAP_HASSLE_MINUTES = 3;
+/** Ranking only: unlocking a bike at the start and docking it at the end, which the trip times leave out. */
+export const HANDLING_MINUTES = 1;
